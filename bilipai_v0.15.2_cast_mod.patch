@@ -1,0 +1,411 @@
+diff --git a/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt b/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
+index 33a94ac..8eea696 100644
+--- a/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
++++ b/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
+@@ -69,6 +69,10 @@ class LocalProxyServer(port: Int = 8901) : NanoHTTPD(port) {
+             return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Manifest not found")
+         }
+ 
++        if (uri == "/subtitle.vtt") {
++            return serveSubtitleVtt(session)
++        }
++
+         if (uri == "/proxy") {
+             return serveProxy(session)
+         }
+@@ -76,6 +80,57 @@ class LocalProxyServer(port: Int = 8901) : NanoHTTPD(port) {
+         return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Not Found")
+     }
+ 
++    private fun serveSubtitleVtt(session: IHTTPSession): NanoHTTPD.Response {
++        val rawUrl = session.parameters["url"]?.firstOrNull()?.trim().orEmpty()
++        if (rawUrl.isEmpty()) {
++            return newFixedLengthResponse(Response.Status.BAD_REQUEST, MIME_PLAINTEXT, "Missing url")
++                .apply { corsHeaders().forEach { (k, v) -> addHeader(k, v) } }
++        }
++        val targetUrl = when {
++            rawUrl.startsWith("//") -> "https:$rawUrl"
++            rawUrl.startsWith("http://") || rawUrl.startsWith("https://") -> rawUrl
++            else -> "https://$rawUrl"
++        }
++        return try {
++            val req = Request.Builder()
++                .url(targetUrl)
++                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
++                .header("Referer", "https://www.bilibili.com")
++                .build()
++            client.newCall(req).execute().use { resp ->
++                if (!resp.isSuccessful) {
++                    return newFixedLengthResponse(
++                        Response.Status.lookup(resp.code) ?: Response.Status.INTERNAL_ERROR,
++                        MIME_PLAINTEXT,
++                        "Upstream subtitle error: ${resp.code}"
++                    ).apply { corsHeaders().forEach { (k, v) -> addHeader(k, v) } }
++                }
++                val jsonBody = resp.body.string()
++                val vttContent = convertBiliJsonToWebVtt(jsonBody)
++                val bytes = vttContent.toByteArray(Charsets.UTF_8)
++                val response = if (session.method == Method.HEAD) {
++                    newFixedLengthResponse(Response.Status.OK, VTT_CONTENT_TYPE, "").apply {
++                        addHeader("Content-Length", bytes.size.toString())
++                    }
++                } else {
++                    newFixedLengthResponse(
++                        Response.Status.OK,
++                        VTT_CONTENT_TYPE,
++                        java.io.ByteArrayInputStream(bytes),
++                        bytes.size.toLong()
++                    )
++                }
++                corsHeaders().forEach { (k, v) -> response.addHeader(k, v) }
++                response.addHeader("Cache-Control", "public, max-age=300")
++                response
++            }
++        } catch (e: Exception) {
++            Logger.w("LocalProxyServer", "serveSubtitleVtt failed: ${e.message}")
++            newFixedLengthResponse(Response.Status.INTERNAL_ERROR, MIME_PLAINTEXT, "Subtitle error")
++                .apply { corsHeaders().forEach { (k, v) -> addHeader(k, v) } }
++        }
++    }
++
+     private fun serveProxy(session: IHTTPSession): NanoHTTPD.Response {
+         val params = session.parameters.mapValues { (_, values) -> values.firstOrNull().orEmpty() }
+         val targetUrl = params["url"]
+@@ -161,6 +216,7 @@ class LocalProxyServer(port: Int = 8901) : NanoHTTPD(port) {
+     companion object {
+         const val PORT = 8901
+         const val DASH_CONTENT_TYPE = "application/dash+xml"
++        const val VTT_CONTENT_TYPE = "text/vtt; charset=utf-8"
+ 
+         private const val MAX_CACHED_MANIFESTS = 8
+         @Volatile private var sharedServer: LocalProxyServer? = null
+@@ -231,6 +287,55 @@ class LocalProxyServer(port: Int = 8901) : NanoHTTPD(port) {
+             return "http://$ipAddress:$activePort/proxy?url=$encodedUrl"
+         }
+ 
++        fun getSubtitleVttUrl(context: Context, biliSubtitleJsonUrl: String): String {
++            ensureStarted()
++            val ipAddress = resolveLocalIpv4Address(context)
++            val trimmed = biliSubtitleJsonUrl.trim()
++            val normalized = if (trimmed.startsWith("//")) "https:$trimmed" else trimmed
++            val encodedUrl = URLEncoder.encode(normalized, "UTF-8")
++            return "http://$ipAddress:$activePort/subtitle.vtt?url=$encodedUrl"
++        }
++
++        internal fun convertBiliJsonToWebVtt(rawJson: String): String {
++            val trimmed = rawJson.trim()
++            if (trimmed.startsWith("WEBVTT")) return trimmed
++            val sb = StringBuilder("WEBVTT\n\n")
++            runCatching {
++                val root = org.json.JSONObject(trimmed)
++                val body = root.optJSONArray("body") ?: return@runCatching
++                for (i in 0 until body.length()) {
++                    val item = body.optJSONObject(i) ?: continue
++                    val fromSec = item.optDouble("from", -1.0)
++                    val toSec = item.optDouble("to", -1.0)
++                    val content = item.optString("content", "").trim()
++                    if (fromSec < 0.0 || toSec <= fromSec || content.isEmpty()) continue
++                    val sanitized = content
++                        .replace("\r\n", "\n")
++                        .replace("\r", "\n")
++                        .replace(Regex("\n{2,}"), "\n")
++                        .replace("-->", "->")
++                    sb.append(formatVttTime(kotlin.math.round(fromSec * 1000.0).toLong()))
++                    sb.append(" --> ")
++                    sb.append(formatVttTime(kotlin.math.round(toSec * 1000.0).toLong()))
++                    sb.append('\n')
++                    sb.append(sanitized)
++                    sb.append("\n\n")
++                }
++            }.onFailure { err ->
++                Logger.w("LocalProxyServer", "convertBiliJsonToWebVtt parse error: ${err.message}")
++            }
++            return sb.toString()
++        }
++
++        private fun formatVttTime(ms: Long): String {
++            val safe = ms.coerceAtLeast(0L)
++            val hours = safe / 3_600_000L
++            val minutes = (safe % 3_600_000L) / 60_000L
++            val seconds = (safe % 60_000L) / 1_000L
++            val millis = safe % 1_000L
++            return String.format(java.util.Locale.US, "%02d:%02d:%02d.%03d", hours, minutes, seconds, millis)
++        }
++
+         internal fun pickBestIpv4Address(addresses: List<InetAddress>): String? {
+             return addresses.asSequence()
+                 .filterIsInstance<Inet4Address>()
+diff --git a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/GoogleCastRouteManager.kt b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/GoogleCastRouteManager.kt
+index b831d64..a1cc02c 100644
+--- a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/GoogleCastRouteManager.kt
++++ b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/GoogleCastRouteManager.kt
+@@ -35,6 +35,10 @@ internal object GoogleCastRouteManager {
+     private var callback: MediaRouter.Callback? = null
+ 
+     private val mainHandler = Handler(Looper.getMainLooper())
++    @Volatile
++    private var discoveryGeneration: Long = 0L
++    @Volatile
++    private var castContextReady: Boolean = false
+     private val endDiscoveryRunnable = Runnable {
+         _isDiscovering.value = false
+     }
+@@ -52,7 +56,8 @@ internal object GoogleCastRouteManager {
+             stopDiscovery()
+             return
+         }
+-        ensureCastContext(context)
++        val generation = ++discoveryGeneration
++        ensureCastContext(context, generation)
+         if (mediaRouter == null) {
+             val router = MediaRouter.getInstance(context.applicationContext)
+             val sel = MediaRouteSelector.Builder()
+@@ -83,12 +88,26 @@ internal object GoogleCastRouteManager {
+             callback = cb
+             updateRoutes(router)
+         } else {
+-            // Refresh with another active-scan window.
+-            mediaRouter?.let { updateRoutes(it) }
++            // Re-register callback to force a fresh GMS active scan window.
++            restartDiscoveryCallback()
+         }
+         markDiscovering()
+     }
+ 
++    private fun restartDiscoveryCallback() {
++        val router = mediaRouter ?: return
++        val sel = selector ?: return
++        val cb = callback ?: return
++        runCatching { router.removeCallback(cb) }
++        router.addCallback(
++            sel,
++            cb,
++            MediaRouter.CALLBACK_FLAG_REQUEST_DISCOVERY or
++                MediaRouter.CALLBACK_FLAG_PERFORM_ACTIVE_SCAN
++        )
++        updateRoutes(router)
++    }
++
+     fun stopDiscovery() {
+         mainHandler.removeCallbacks(endDiscoveryRunnable)
+         val router = mediaRouter
+@@ -112,8 +131,18 @@ internal object GoogleCastRouteManager {
+         mainHandler.postDelayed(endDiscoveryRunnable, ACTIVE_SCAN_WINDOW_MS)
+     }
+ 
+-    private fun ensureCastContext(context: Context) {
++    private fun ensureCastContext(context: Context, generation: Long) {
++        if (castContextReady) return
+         CastContext.getSharedInstance(context.applicationContext, Dispatchers.IO.asExecutor())
++            .addOnSuccessListener {
++                castContextReady = true
++                mainHandler.post {
++                    if (discoveryGeneration == generation && mediaRouter != null) {
++                        restartDiscoveryCallback()
++                        markDiscovering()
++                    }
++                }
++            }
+             .addOnFailureListener { error ->
+                 Logger.w(TAG, "CastContext init failed (GMS missing or unavailable): ${error.message}")
+             }
+diff --git a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt
+index 3a4fc6d..c1802b7 100644
+--- a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt
++++ b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt
+@@ -7,9 +7,11 @@ import android.net.Uri
+ import androidx.media3.cast.CastPlayer
+ import androidx.media3.cast.RemoteCastPlayer
+ import androidx.media3.cast.SessionAvailabilityListener
++import androidx.media3.common.C
+ import androidx.media3.common.DeviceInfo
+ import androidx.media3.common.MediaItem
+ import androidx.media3.common.MediaMetadata
++import androidx.media3.common.MimeTypes
+ import androidx.media3.common.Player
+ import androidx.mediarouter.media.MediaRouter
+ import com.android.purebilibili.core.util.Logger
+@@ -54,10 +56,29 @@ internal fun buildMedia3CastMediaItem(request: CastPluginMediaRequest): MediaIte
+             }
+         }
+         .build()
++    val subtitleConfigs = request.subtitleUrl
++        ?.trim()
++        ?.takeIf { it.isNotEmpty() }
++        ?.let { subUrl ->
++            listOf(
++                MediaItem.SubtitleConfiguration.Builder(Uri.parse(subUrl))
++                    .setMimeType(MimeTypes.TEXT_VTT)
++                    .setLanguage(request.subtitleLanguage.ifBlank { "zh" })
++                    .setLabel(request.subtitleLabel.ifBlank { "AI 字幕" })
++                    .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
++                    .build()
++            )
++        }
++        .orEmpty()
+     return MediaItem.Builder()
+         .setUri(Uri.parse(request.url))
+         .setMimeType(safeMime)
+         .setMediaMetadata(metadata)
++        .apply {
++            if (subtitleConfigs.isNotEmpty()) {
++                setSubtitleConfigurations(subtitleConfigs)
++            }
++        }
+         .build()
+ }
+ 
+@@ -174,10 +195,25 @@ internal object Media3CastPlaybackController {
+             activeTitle = media.title.trim().ifEmpty { MEDIA3_CAST_FALLBACK_TITLE }
+             activeDeviceLabel = deviceLabel
+             val item = buildMedia3CastMediaItem(media)
++            // Reset ended state immediately so UI does not observe stale STATE_ENDED from previous episode
++            _playbackState.update {
++                CastPluginPlaybackState(
++                    isActive = true,
++                    deviceLabel = activeDeviceLabel,
++                    title = activeTitle,
++                    isPlaying = false,
++                    isBuffering = true,
++                    currentPositionMs = media.startPositionMs.coerceAtLeast(0L),
++                    durationMs = 0L,
++                    bufferedPositionMs = 0L,
++                    canSeek = false,
++                    sessionId = controlledSession?.id,
++                    isEnded = false,
++                )
++            }
+             player.setMediaItem(item, media.startPositionMs.coerceAtLeast(0L))
+             player.playWhenReady = media.autoplay
+             player.prepare()
+-            publishState(player)
+             startPositionSync(player)
+             Result.success(Unit)
+         } catch (cancelled: CancellationException) {
+@@ -319,6 +355,7 @@ internal object Media3CastPlaybackController {
+                 bufferedPositionMs = bufferedMs,
+                 canSeek = player.isCurrentMediaItemSeekable || durationMs > 0L,
+                 sessionId = controlledSession?.id,
++                isEnded = player.playbackState == Player.STATE_ENDED,
+             )
+         }
+     }
+diff --git a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
+index 31ac4ef..c60f980 100644
+--- a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
++++ b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
+@@ -266,7 +266,7 @@ internal fun shouldReloadActiveCastAfterMediaSourceChange(
+     currentSignature: CastMediaSourceSignature,
+     lastCastSignature: CastMediaSourceSignature?
+ ): Boolean {
+-    if (!activePluginExists || !activeRouteExists || !pluginState.isActive || lastCastSignature == null) return false
++    if (!activePluginExists || !activeRouteExists || (!pluginState.isActive && !pluginState.isEnded) || lastCastSignature == null) return false
+     return currentSignature != lastCastSignature
+ }
+ 
+@@ -2235,6 +2235,8 @@ private fun VideoPlayerOverlayContent(
+             activeCastRouteState = activeCastRouteState,
+             lastCastMediaSignatureState = lastCastMediaSignatureState,
+             lastCastMediaUrlState = lastCastMediaUrlState,
++            subtitleTracks = state.subtitleTracks,
++            onCastPlaybackEnded = { navigateEpisode(forward = true) },
+         )
+ 
+ 
+@@ -4666,6 +4668,8 @@ internal fun PlayerCastPlaybackHost(
+     activeCastRouteState: MutableState<CastPluginRoute?>,
+     lastCastMediaSignatureState: MutableState<CastMediaSourceSignature?>,
+     lastCastMediaUrlState: MutableState<String?>,
++    subtitleTracks: List<com.android.purebilibili.core.subtitle.SubtitleTrackMeta> = emptyList(),
++    onCastPlaybackEnded: () -> Unit = {},
+ ) {
+     val context = LocalContext.current
+     var showCastDialog by showCastDialogState
+@@ -4677,6 +4681,21 @@ internal fun PlayerCastPlaybackHost(
+     val currentCastSignature = remember(currentAid, cid, currentQuality, currentVideoUrl, currentAudioUrl) {
+         buildCastMediaSourceSignature(currentAid, cid, currentQuality, currentVideoUrl, currentAudioUrl)
+     }
++    val preferredSubtitleTrack = remember(subtitleTracks) {
++        subtitleTracks.firstOrNull { it.subtitleUrl.isNotBlank() && it.lan.contains("zh", ignoreCase = true) }
++            ?: subtitleTracks.firstOrNull { it.subtitleUrl.isNotBlank() }
++    }
++    val handledCastEndCidState = remember { mutableStateOf<Long?>(null) }
++    LaunchedEffect(pluginPlaybackState.value.isEnded, pluginPlaybackState.value.sessionId, cid, activeCastPlugin, lastCastMediaSignature) {
++        val snapshot = pluginPlaybackState.value
++        val isCurrentEpisodeCast = lastCastMediaSignature?.cid == cid
++        if (activeCastPlugin != null && isCurrentEpisodeCast && snapshot.isEnded && handledCastEndCidState.value != cid) {
++            handledCastEndCidState.value = cid
++            onCastPlaybackEnded()
++        } else if (!snapshot.isEnded && handledCastEndCidState.value == cid) {
++            handledCastEndCidState.value = null
++        }
++    }
+     if (showCastDialog) {
+         CastDevicePicker(nativePickerTheme) {
+             DeviceListDialog(
+@@ -4707,12 +4726,18 @@ internal fun PlayerCastPlaybackHost(
+                             return@launch
+                         }
+                         val pluginCastUrl = resolution.url
++                        val subtitleVttUrl = preferredSubtitleTrack?.subtitleUrl
++                            ?.takeIf { it.isNotBlank() }
++                            ?.let { LocalProxyServer.getSubtitleVttUrl(context, it) }
+                         val mediaRequest = CastPluginMediaRequest(
+                             url = pluginCastUrl,
+                             title = videoTitle,
+                             creator = videoOwnerName,
+                             contentType = resolution.contentType,
+                             startPositionMs = player.currentPosition.coerceAtLeast(0L),
++                            subtitleUrl = subtitleVttUrl,
++                            subtitleLanguage = preferredSubtitleTrack?.lan?.ifBlank { "zh" } ?: "zh",
++                            subtitleLabel = preferredSubtitleTrack?.lanDoc?.ifBlank { "AI 字幕" } ?: "AI 字幕",
+                         )
+                         val result = plugin.cast(context, route, mediaRequest)
+                         if (result.isSuccess) {
+@@ -4779,13 +4804,20 @@ internal fun PlayerCastPlaybackHost(
+             return@LaunchedEffect
+         }
+ 
++        val isEpisodeSwitch = lastCastMediaSignature?.cid != cid || lastCastMediaSignature?.aid != currentAid
++        val subtitleVttUrl = preferredSubtitleTrack?.subtitleUrl
++            ?.takeIf { it.isNotBlank() }
++            ?.let { LocalProxyServer.getSubtitleVttUrl(context, it) }
+         val request = CastPluginMediaRequest(
+             url = resolution.url,
+             title = videoTitle,
+             creator = videoOwnerName,
+             contentType = resolution.contentType,
+-            startPositionMs = pluginPlaybackState.value.currentPositionMs.coerceAtLeast(0L),
+-            autoplay = pluginPlaybackState.value.isPlaying
++            startPositionMs = if (isEpisodeSwitch) 0L else pluginPlaybackState.value.currentPositionMs.coerceAtLeast(0L),
++            autoplay = if (isEpisodeSwitch) true else pluginPlaybackState.value.isPlaying,
++            subtitleUrl = subtitleVttUrl,
++            subtitleLanguage = preferredSubtitleTrack?.lan?.ifBlank { "zh" } ?: "zh",
++            subtitleLabel = preferredSubtitleTrack?.lanDoc?.ifBlank { "AI 字幕" } ?: "AI 字幕",
+         )
+ 
+         val result = plugin.cast(context, route, request)
+diff --git a/plugin-sdk/src/main/java/com/android/purebilibili/plugin/sdk/CastPluginApi.kt b/plugin-sdk/src/main/java/com/android/purebilibili/plugin/sdk/CastPluginApi.kt
+index 544dded..7bfbd0b 100644
+--- a/plugin-sdk/src/main/java/com/android/purebilibili/plugin/sdk/CastPluginApi.kt
++++ b/plugin-sdk/src/main/java/com/android/purebilibili/plugin/sdk/CastPluginApi.kt
+@@ -17,7 +17,10 @@ data class CastPluginMediaRequest(
+     val creator: String = "",
+     val contentType: String = "video/mp4",
+     val startPositionMs: Long = 0L,
+-    val autoplay: Boolean = true
++    val autoplay: Boolean = true,
++    val subtitleUrl: String? = null,
++    val subtitleLanguage: String = "zh",
++    val subtitleLabel: String = "AI 字幕",
+ )
+ 
+ data class CastPluginPlaybackState(
+@@ -31,6 +34,7 @@ data class CastPluginPlaybackState(
+     val bufferedPositionMs: Long = 0L,
+     val canSeek: Boolean = true,
+     val sessionId: String? = null,
++    val isEnded: Boolean = false,
+ )
+ 
+ private val defaultPlaybackState: StateFlow<CastPluginPlaybackState> =

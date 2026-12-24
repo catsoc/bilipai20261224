@@ -1,0 +1,88 @@
+name: Build BiliPai Cast Mod APK
+
+on:
+  push:
+    paths:
+      - '*.patch'
+      - '.github/workflows/build-bilipai-cast-mod.yml'
+  workflow_dispatch:
+    inputs:
+      target_ref:
+        description: '要套用補丁的 BiliPai 官方版本標籤（預設 v0.15.2，未來想試新版可填新版本號）'
+        required: true
+        default: 'v0.15.2'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  TARGET_REF: ${{ inputs.target_ref || 'v0.15.2' }}
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout your repository
+        uses: actions/checkout@v4
+
+      - name: Checkout BiliPai source (${{ env.TARGET_REF }})
+        uses: actions/checkout@v4
+        with:
+          repository: jay3-yy/BiliPai
+          ref: ${{ env.TARGET_REF }}
+          path: bilipai-src
+
+      - name: Apply Cast Mod Patch
+        working-directory: bilipai-src
+        run: |
+          if git apply --check ../bilipai_v0.15.2_cast_mod.patch; then
+            git apply ../bilipai_v0.15.2_cast_mod.patch
+          else
+            echo "直接套用失敗，嘗試 3-way 自動合併..."
+            if git apply --3way ../bilipai_v0.15.2_cast_mod.patch; then
+              echo "3-way 合併成功！"
+            else
+              echo "❌ 補丁與 ${{ env.TARGET_REF }} 有衝突（代表官方改動了投屏相關程式碼）。請先確認官方是否已內建修復，或將此版本號提供給助手更新 .patch 檔。"
+              exit 1
+            fi
+          fi
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Accept Android SDK Licenses & Install API 37.2
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+            "platform-tools" \
+            "platforms;android-37.2" \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0"
+
+      - name: Build Smooth APK (arm64-v8a, side-by-side install)
+        working-directory: bilipai-src
+        run: |
+          chmod +x gradlew
+          # Maven Central 偶爾會對存在的套件回 404，失敗時重試
+          for i in 1 2 3; do
+            ./gradlew :app:assembleSmooth --no-daemon --refresh-dependencies && exit 0
+            echo "第 $i 次打包失敗，30 秒後重試"
+            sleep 30
+          done
+          exit 1
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BiliPai-${{ env.TARGET_REF }}-CastMod-smooth-apk
+          path: bilipai-src/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
