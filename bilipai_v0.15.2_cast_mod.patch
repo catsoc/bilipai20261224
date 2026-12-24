@@ -364,10 +364,10 @@ index 3a4fc6d..f11b283 100644
      }
 diff --git a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/SubtitleMediaItemConverter.kt b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/SubtitleMediaItemConverter.kt
 new file mode 100644
-index 0000000..33b0da8
+index 0000000..b928ae9
 --- /dev/null
 +++ b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/SubtitleMediaItemConverter.kt
-@@ -0,0 +1,48 @@
+@@ -0,0 +1,50 @@
 +package com.android.purebilibili.feature.plugin.googlecast
 +
 +import androidx.annotation.OptIn
@@ -404,12 +404,14 @@ index 0000000..33b0da8
 +                .build()
 +        }
 +        val info = MediaInfo.Builder(media.contentId)
-+            .setContentType(media.contentType)
-+            .setContentUrl(media.contentUrl)
-+            .setMetadata(media.metadata)
-+            .setCustomData(media.customData)
 +            .setMediaTracks(tracks)
-+            .apply { if (media.streamType != MediaInfo.STREAM_TYPE_INVALID) setStreamType(media.streamType) }
++            .apply {
++                media.contentType?.let { setContentType(it) }
++                media.contentUrl?.let { setContentUrl(it) }
++                media.metadata?.let { setMetadata(it) }
++                media.customData?.let { setCustomData(it) }
++                if (media.streamType != MediaInfo.STREAM_TYPE_INVALID) setStreamType(media.streamType)
++            }
 +            .build()
 +        return MediaQueueItem.Builder(info)
 +            .setActiveTrackIds(longArrayOf(tracks.first().id))
