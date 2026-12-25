@@ -1283,10 +1283,10 @@ index 0000000..44f1f6a
 +}
 diff --git a/app/src/test/java/com/android/purebilibili/feature/video/ui/overlay/CastSubtitleSyncTest.kt b/app/src/test/java/com/android/purebilibili/feature/video/ui/overlay/CastSubtitleSyncTest.kt
 new file mode 100644
-index 0000000..a724cd0
+index 0000000..7fe43dd
 --- /dev/null
 +++ b/app/src/test/java/com/android/purebilibili/feature/video/ui/overlay/CastSubtitleSyncTest.kt
-@@ -0,0 +1,213 @@
+@@ -0,0 +1,214 @@
 +package com.android.purebilibili.feature.video.ui.overlay
 +
 +import android.content.Context
@@ -1307,6 +1307,7 @@ index 0000000..a724cd0
 +import com.android.purebilibili.plugin.sdk.CastPluginMediaRequest
 +import com.android.purebilibili.plugin.sdk.CastPluginPlaybackState
 +import com.android.purebilibili.plugin.sdk.CastPluginRoute
++import com.android.purebilibili.plugin.sdk.PluginCapabilityManifest
 +import java.lang.reflect.Proxy
 +import java.time.Duration
 +import kotlinx.coroutines.flow.MutableStateFlow
@@ -1326,8 +1327,8 @@ index 0000000..a724cd0
 +    private class FakeTv(private val canSwitchSubtitle: Boolean) : CastPluginApi {
 +        override val id = "fake"
 +        override val name = "Fake"
-+        override val description = ""
 +        override val version = "1"
++        override val capabilityManifest: PluginCapabilityManifest get() = error("unused")
 +        override val routes = MutableStateFlow(emptyList<CastPluginRoute>())
 +        override val playbackState =
 +            MutableStateFlow(CastPluginPlaybackState(isActive = true, isPlaying = true, currentPositionMs = 42_000L))
