@@ -1,3 +1,368 @@
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 85ee2cb..6b74c35 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -1320,6 +1320,11 @@
+             </intent-filter>
+         </service>
+         
++        <service
++            android:name=".feature.cast.CastKeepAliveService"
++            android:exported="false"
++            android:foregroundServiceType="mediaPlayback" />
++
+         <!-- 📋 FileProvider for log export sharing -->
+         <provider
+             android:name="androidx.core.content.FileProvider"
+diff --git a/app/src/main/java/com/android/purebilibili/core/notification/liveupdate/CastLiveUpdateCoordinator.kt b/app/src/main/java/com/android/purebilibili/core/notification/liveupdate/CastLiveUpdateCoordinator.kt
+index 1fda436..ee891d8 100644
+--- a/app/src/main/java/com/android/purebilibili/core/notification/liveupdate/CastLiveUpdateCoordinator.kt
++++ b/app/src/main/java/com/android/purebilibili/core/notification/liveupdate/CastLiveUpdateCoordinator.kt
+@@ -1,5 +1,7 @@
+ package com.android.purebilibili.core.notification.liveupdate
+ 
++import android.app.Notification
++import android.app.NotificationManager
+ import android.app.PendingIntent
+ import android.content.Context
+ import android.content.Intent
+@@ -8,7 +10,9 @@ import androidx.core.app.NotificationManagerCompat
+ import com.android.purebilibili.MainActivity
+ import com.android.purebilibili.core.coroutines.AppScope
+ import com.android.purebilibili.core.plugin.PluginManager
++import com.android.purebilibili.feature.cast.CastKeepAliveService
+ import com.android.purebilibili.feature.cast.SsdpCastClient
++import com.android.purebilibili.feature.cast.shouldKeepCastAlive
+ import com.android.purebilibili.plugin.sdk.CastPluginApi
+ import com.android.purebilibili.plugin.sdk.CastPluginPlaybackState
+ import kotlinx.coroutines.ExperimentalCoroutinesApi
+@@ -18,6 +22,7 @@ import kotlinx.coroutines.flow.combine
+ import kotlinx.coroutines.flow.distinctUntilChanged
+ import kotlinx.coroutines.flow.flatMapLatest
+ import kotlinx.coroutines.flow.map
++import kotlinx.coroutines.flow.onEach
+ import kotlinx.coroutines.launch
+ 
+ @OptIn(ExperimentalCoroutinesApi::class)
+@@ -25,10 +30,22 @@ internal object CastLiveUpdateCoordinator {
+ 
+     private var monitorJob: Job? = null
+ 
++    /** 前台服务启动时要立刻有通知可用。 */
++    @Volatile
++    var currentState = CastPluginPlaybackState()
++        private set
++
+     fun start(context: Context) {
+         if (monitorJob?.isActive == true) return
+         val appContext = context.applicationContext
+         monitorJob = AppScope.ioScope.launch {
++            launch {
++                observeActiveCastPlaybackState()
++                    .onEach { currentState = it }
++                    .map(::shouldKeepCastAlive)
++                    .distinctUntilChanged()
++                    .collect { keepAlive -> if (keepAlive) CastKeepAliveService.start(appContext) }
++            }
+             var lastEmittedState: LiveUpdateCastState? = null
+             var lastUpdatedElapsedMs = 0L
+ 
+@@ -47,15 +64,7 @@ internal object CastLiveUpdateCoordinator {
+                         return@collect
+                     }
+ 
+-                    val nextState = LiveUpdateCastState(
+-                        title = activeState.title,
+-                        deviceLabel = activeState.deviceLabel,
+-                        isPlaying = activeState.isPlaying,
+-                        isBuffering = activeState.isBuffering,
+-                        currentPositionMs = activeState.currentPositionMs,
+-                        durationMs = activeState.durationMs,
+-                        sessionId = activeState.sessionId,
+-                    )
++                    val nextState = activeState.toLiveUpdateState()
+                     val nowElapsedMs = SystemClock.elapsedRealtime()
+                     if (!shouldEmitCastLiveUpdateNotification(
+                             previous = lastEmittedState,
+@@ -68,23 +77,9 @@ internal object CastLiveUpdateCoordinator {
+                     }
+ 
+                     runCatching {
+-                        LiveUpdateNotificationFactory.postCastNotification(
+-                            context = appContext,
+-                            state = nextState,
+-                            contentIntent = createLaunchAppPendingIntent(appContext),
+-                            togglePlayPauseIntent = nextState.sessionId?.let { sessionId ->
+-                                LiveUpdateActionReceiver.createCastActionPendingIntent(
+-                                    appContext,
+-                                    sessionId,
+-                                    if (nextState.isPlaying) LiveUpdateActionReceiver.ACTION_CAST_PAUSE
+-                                    else LiveUpdateActionReceiver.ACTION_CAST_PLAY,
+-                                )
+-                            },
+-                            stopIntent = nextState.sessionId?.let { sessionId ->
+-                                LiveUpdateActionReceiver.createCastActionPendingIntent(
+-                                    appContext, sessionId, LiveUpdateActionReceiver.ACTION_CAST_STOP,
+-                                )
+-                            },
++                        appContext.getSystemService(NotificationManager::class.java)?.notify(
++                            LiveUpdateNotificationFactory.CAST_LIVE_UPDATE_NOTIFICATION_ID,
++                            buildNotification(appContext, activeState),
+                         )
+                         lastEmittedState = nextState
+                         lastUpdatedElapsedMs = nowElapsedMs
+@@ -93,7 +88,39 @@ internal object CastLiveUpdateCoordinator {
+         }
+     }
+ 
+-    private fun observeActiveCastPlaybackState(): Flow<CastPluginPlaybackState> {
++    private fun CastPluginPlaybackState.toLiveUpdateState() = LiveUpdateCastState(
++        title = title,
++        deviceLabel = deviceLabel,
++        isPlaying = isPlaying,
++        isBuffering = isBuffering,
++        currentPositionMs = currentPositionMs,
++        durationMs = durationMs,
++        sessionId = sessionId,
++    )
++
++    fun buildNotification(context: Context, activeState: CastPluginPlaybackState): Notification {
++        val state = activeState.toLiveUpdateState()
++        return LiveUpdateNotificationFactory.buildCastNotification(
++            context = context,
++            state = state,
++            contentIntent = createLaunchAppPendingIntent(context),
++            togglePlayPauseIntent = state.sessionId?.let { sessionId ->
++                LiveUpdateActionReceiver.createCastActionPendingIntent(
++                    context,
++                    sessionId,
++                    if (state.isPlaying) LiveUpdateActionReceiver.ACTION_CAST_PAUSE
++                    else LiveUpdateActionReceiver.ACTION_CAST_PLAY,
++                )
++            },
++            stopIntent = state.sessionId?.let { sessionId ->
++                LiveUpdateActionReceiver.createCastActionPendingIntent(
++                    context, sessionId, LiveUpdateActionReceiver.ACTION_CAST_STOP,
++                )
++            },
++        )
++    }
++
++    fun observeActiveCastPlaybackState(): Flow<CastPluginPlaybackState> {
+         return PluginManager.pluginsFlow
+             .map { infos ->
+                 infos.mapNotNull { info ->
+@@ -104,7 +131,7 @@ internal object CastLiveUpdateCoordinator {
+             .flatMapLatest { castPlugins ->
+                 val flows = (castPlugins.map { it.playbackState } + SsdpCastClient.playbackState).distinct()
+                 combine(flows) { states ->
+-                    states.firstOrNull { it.isActive } ?: CastPluginPlaybackState()
++                    states.firstOrNull { it.isActive || it.isEnded } ?: CastPluginPlaybackState()
+                 }
+             }
+             .distinctUntilChanged()
+diff --git a/app/src/main/java/com/android/purebilibili/core/notification/liveupdate/LiveUpdateNotificationFactory.kt b/app/src/main/java/com/android/purebilibili/core/notification/liveupdate/LiveUpdateNotificationFactory.kt
+index f099033..c2b455b 100644
+--- a/app/src/main/java/com/android/purebilibili/core/notification/liveupdate/LiveUpdateNotificationFactory.kt
++++ b/app/src/main/java/com/android/purebilibili/core/notification/liveupdate/LiveUpdateNotificationFactory.kt
+@@ -166,25 +166,6 @@ internal object LiveUpdateNotificationFactory {
+         return builder.build()
+     }
+ 
+-    fun postCastNotification(
+-        context: Context,
+-        state: LiveUpdateCastState,
+-        contentIntent: PendingIntent?,
+-        togglePlayPauseIntent: PendingIntent?,
+-        stopIntent: PendingIntent?,
+-    ) {
+-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
+-        ensureLiveUpdateChannel(context)
+-        val notification = buildCastNotification(
+-            context = context,
+-            state = state,
+-            contentIntent = contentIntent,
+-            togglePlayPauseIntent = togglePlayPauseIntent,
+-            stopIntent = stopIntent,
+-        )
+-        manager.notify(CAST_LIVE_UPDATE_NOTIFICATION_ID, notification)
+-    }
+-
+     fun cancelCastNotification(context: Context) {
+         val manager = context.getSystemService(NotificationManager::class.java) ?: return
+         manager.cancel(CAST_LIVE_UPDATE_NOTIFICATION_ID)
+diff --git a/app/src/main/java/com/android/purebilibili/feature/cast/CastKeepAliveService.kt b/app/src/main/java/com/android/purebilibili/feature/cast/CastKeepAliveService.kt
+new file mode 100644
+index 0000000..7af5040
+--- /dev/null
++++ b/app/src/main/java/com/android/purebilibili/feature/cast/CastKeepAliveService.kt
+@@ -0,0 +1,105 @@
++package com.android.purebilibili.feature.cast
++
++import android.app.Service
++import android.content.Context
++import android.content.Intent
++import android.content.pm.ServiceInfo
++import android.net.wifi.WifiManager
++import android.os.Build
++import android.os.IBinder
++import android.os.PowerManager
++import androidx.core.app.ServiceCompat
++import androidx.core.content.ContextCompat
++import com.android.purebilibili.core.notification.liveupdate.CastLiveUpdateCoordinator
++import com.android.purebilibili.core.notification.liveupdate.LiveUpdateNotificationFactory
++import com.android.purebilibili.core.util.Logger
++import com.android.purebilibili.plugin.sdk.CastPluginPlaybackState
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.Job
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.cancel
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.collectLatest
++import kotlinx.coroutines.flow.distinctUntilChanged
++import kotlinx.coroutines.flow.map
++import kotlinx.coroutines.launch
++
++internal fun shouldKeepCastAlive(state: CastPluginPlaybackState): Boolean = state.isPlaying || state.isBuffering
++
++/** 多久之后可以放掉保活；null 表示正在播，不能放。 */
++internal fun resolveCastKeepAliveTimeoutMs(state: CastPluginPlaybackState): Long? = when {
++    shouldKeepCastAlive(state) -> null
++    state.isActive || state.isEnded -> 10 * 60_000L
++    else -> 15_000L
++}
++
++/**
++ * 电视的影片和字幕都由手机上的本地代理提供。没有前台服务时，锁屏后系统会冻结进程、
++ * 关掉 Wi-Fi，电视就会卡住，也接不到下一集。
++ */
++class CastKeepAliveService : Service() {
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
++    private var watchJob: Job? = null
++    private var latestStartId = 0
++    private var wakeLock: PowerManager.WakeLock? = null
++    private var wifiLock: WifiManager.WifiLock? = null
++
++    override fun onBind(intent: Intent?): IBinder? = null
++
++    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
++        latestStartId = startId
++        ServiceCompat.startForeground(
++            this,
++            LiveUpdateNotificationFactory.CAST_LIVE_UPDATE_NOTIFICATION_ID,
++            CastLiveUpdateCoordinator.buildNotification(this, CastLiveUpdateCoordinator.currentState),
++            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK else 0,
++        )
++        acquireLocks()
++        if (watchJob == null) {
++            watchJob = scope.launch {
++                CastLiveUpdateCoordinator.observeActiveCastPlaybackState()
++                    .map(::resolveCastKeepAliveTimeoutMs)
++                    .distinctUntilChanged()
++                    .collectLatest { timeoutMs ->
++                        if (timeoutMs == null) return@collectLatest
++                        delay(timeoutMs)
++                        stopSelf(latestStartId)
++                    }
++            }
++        }
++        return START_NOT_STICKY
++    }
++
++    override fun onDestroy() {
++        scope.cancel()
++        wakeLock?.takeIf { it.isHeld }?.release()
++        wifiLock?.takeIf { it.isHeld }?.release()
++        super.onDestroy()
++    }
++
++    @Suppress("DEPRECATION")
++    private fun acquireLocks() {
++        if (wakeLock == null) {
++            wakeLock = getSystemService(PowerManager::class.java)
++                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "BiliPai:cast")
++                ?.apply { setReferenceCounted(false); acquire() }
++        }
++        if (wifiLock == null) {
++            wifiLock = applicationContext.getSystemService(WifiManager::class.java)
++                ?.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "BiliPai:cast")
++                ?.apply { setReferenceCounted(false); acquire() }
++        }
++    }
++
++    companion object {
++        fun start(context: Context) {
++            runCatching {
++                ContextCompat.startForegroundService(context, Intent(context, CastKeepAliveService::class.java))
++            }.onFailure {
++                // Android 12 起不能从后台启动前台服务；投屏都从前台开始，这里只是兜底。
++                Logger.w("CastKeepAlive", "start failed: ${it.message}")
++            }
++        }
++    }
++}
+diff --git a/app/src/main/java/com/android/purebilibili/feature/cast/DlnaEndDetector.kt b/app/src/main/java/com/android/purebilibili/feature/cast/DlnaEndDetector.kt
+new file mode 100644
+index 0000000..202d859
+--- /dev/null
++++ b/app/src/main/java/com/android/purebilibili/feature/cast/DlnaEndDetector.kt
+@@ -0,0 +1,55 @@
++package com.android.purebilibili.feature.cast
++
++/**
++ * DLNA 没有「播完」事件，只能从轮询结果推断：电视播过之后停下来，而且停在片尾附近。
++ * 用遥控器中途停止不算播完，否则会自己跳到下一集。
++ */
++internal class DlnaEndDetector(
++    private val startedAtMs: Long,
++    /** 不少电视不回报片长，此时用投屏时已知的片长。 */
++    private val fallbackDurationMs: Long,
++) {
++    private var hasPlayed = false
++    private var lastPositionMs = 0L
++    private var lastSeenAtMs = 0L
++    private var wasPlaying = false
++    private var durationMs = 0L
++    private var atEndSinceMs: Long? = null
++    /** 停止当下推算的播放位置；只算一次，免得停越久越像播完。 */
++    private var stoppedAtPositionMs: Long? = null
++
++    fun update(transportState: String, positionMs: Long?, reportedDurationMs: Long?, nowMs: Long): Boolean {
++        reportedDurationMs?.takeIf { it > 0L }?.let { durationMs = it }
++        val duration = durationMs.takeIf { it > 0L } ?: fallbackDurationMs
++        val ended = when (transportState) {
++            "PLAYING", "PAUSED_PLAYBACK" -> {
++                wasPlaying = transportState == "PLAYING"
++                hasPlayed = hasPlayed || wasPlaying
++                positionMs?.let { lastPositionMs = it }
++                lastSeenAtMs = nowMs
++                stoppedAtPositionMs = null
++                // 有些电视播完后停在最后一格，不会变成 STOPPED。
++                atEndSinceMs = if (lastPositionMs >= duration - AT_END_MS) atEndSinceMs ?: nowMs else null
++                atEndSinceMs?.let { nowMs - it >= STUCK_AT_END_MS } == true
++            }
++            "STOPPED", "NO_MEDIA_PRESENT" -> {
++                val stoppedAt = stoppedAtPositionMs ?: run {
++                    val played = if (wasPlaying) (nowMs - lastSeenAtMs).coerceIn(0L, MAX_POLL_GAP_MS) else 0L
++                    (lastPositionMs + played).also { stoppedAtPositionMs = it }
++                }
++                stoppedAt >= duration - STOPPED_NEAR_END_MS
++            }
++            else -> false
++        }
++        return ended && hasPlayed && duration > 0L && nowMs - startedAtMs >= SETTLE_MS
++    }
++
++    private companion object {
++        /** 刚投屏时电视可能还回报上一集的进度。 */
++        const val SETTLE_MS = 5_000L
++        const val AT_END_MS = 1_000L
++        const val STUCK_AT_END_MS = 5_000L
++        const val STOPPED_NEAR_END_MS = 5_000L
++        const val MAX_POLL_GAP_MS = 15_000L
++    }
++}
 diff --git a/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt b/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
 index 33a94ac..d06f1b9 100644
 --- a/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
@@ -173,22 +538,48 @@ index 33a94ac..d06f1b9 100644
              return addresses.asSequence()
                  .filterIsInstance<Inet4Address>()
 diff --git a/app/src/main/java/com/android/purebilibili/feature/cast/SsdpCastClient.kt b/app/src/main/java/com/android/purebilibili/feature/cast/SsdpCastClient.kt
-index 9e07573..d19380f 100644
+index 9e07573..d363088 100644
 --- a/app/src/main/java/com/android/purebilibili/feature/cast/SsdpCastClient.kt
 +++ b/app/src/main/java/com/android/purebilibili/feature/cast/SsdpCastClient.kt
-@@ -46,6 +46,7 @@ import com.android.purebilibili.core.util.localizedString
+@@ -22,6 +22,7 @@ import kotlinx.coroutines.suspendCancellableCoroutine
+ import kotlinx.coroutines.sync.Mutex
+ import kotlinx.coroutines.sync.withLock
+ import kotlinx.coroutines.withContext
++import android.os.SystemClock
+ import okhttp3.MediaType.Companion.toMediaType
+ import okhttp3.Call
+ import okhttp3.Callback
+@@ -46,6 +47,8 @@ import com.android.purebilibili.core.util.localizedString
   * 避免挂着的投屏会话整夜每秒唤醒无线电。
   */
  private const val FOREGROUND_CAST_POLL_INTERVAL_MS = 1_000L
 +private const val INITIAL_SEEK_ATTEMPTS = 4
++private const val UNREACHABLE_TIMEOUT_MS = 60_000L
  private const val BACKGROUND_CAST_POLL_INTERVAL_MS = 5_000L
  
  internal fun resolveCastPlaybackPollIntervalMs(isInBackground: Boolean): Long =
-@@ -102,12 +103,20 @@ object SsdpCastClient {
+@@ -63,7 +66,14 @@ object SsdpCastClient {
+     private val _playbackState = MutableStateFlow(CastPluginPlaybackState())
+     val playbackState: StateFlow<CastPluginPlaybackState> = _playbackState.asStateFlow()
+ 
+-    private data class PlaybackSession(val id: String, val endpoint: AvTransportEndpoint)
++    private class PlaybackSession(
++        val id: String,
++        val endpoint: AvTransportEndpoint,
++        val endDetector: DlnaEndDetector,
++    ) {
++        /** 只有轮询协程会读写。 */
++        var lastResponseAtMs: Long = SystemClock.elapsedRealtime()
++    }
+ 
+     private val commandMutex = Mutex()
+     private val sessionLock = Any()
+@@ -102,12 +112,21 @@ object SsdpCastClient {
          startPositionMs: Long = 0L,
          autoplay: Boolean = true,
          contentType: String = "video/mp4",
 +        subtitleVttUrl: String? = null,
++        durationMs: Long = 0L,
      ): Result<Unit> = executeCommand {
          val profile = fetchDeviceProfile(device.location)
          val endpoint = profile?.avTransportEndpoint
@@ -206,7 +597,7 @@ index 9e07573..d19380f 100644
  
          sendSoapAction(
              endpoint = endpoint,
-@@ -124,15 +133,20 @@ object SsdpCastClient {
+@@ -124,15 +143,20 @@ object SsdpCastClient {
          }
  
          if (startPositionMs > 0L) {
@@ -235,7 +626,71 @@ index 9e07573..d19380f 100644
              }
          }
  
-@@ -522,22 +536,37 @@ object SsdpCastClient {
+@@ -154,7 +178,9 @@ object SsdpCastClient {
+             endpoint = endpoint,
+             deviceLabel = profile.friendlyName.ifBlank { device.server },
+             title = title,
+-            isPlaying = autoplay
++            isPlaying = autoplay,
++            startPositionMs = startPositionMs,
++            durationMs = durationMs,
+         )
+         Logger.i(TAG, "📺 [SSDP] Cast command sent to ${device.server.take(40)}")
+     }
+@@ -425,16 +451,21 @@ object SsdpCastClient {
+         endpoint: AvTransportEndpoint,
+         deviceLabel: String,
+         title: String,
+-        isPlaying: Boolean
++        isPlaying: Boolean,
++        startPositionMs: Long,
++        durationMs: Long,
+     ) = synchronized(sessionLock) {
+         pollJob?.cancel()
+-        val session = PlaybackSession(UUID.randomUUID().toString(), endpoint)
++        val session = PlaybackSession(
++            UUID.randomUUID().toString(), endpoint, DlnaEndDetector(SystemClock.elapsedRealtime(), durationMs),
++        )
+         activeSession = session
+         _playbackState.value = CastPluginPlaybackState(
+             isActive = true,
+             deviceLabel = deviceLabel,
+             title = title,
+             isPlaying = isPlaying,
++            currentPositionMs = startPositionMs.coerceAtLeast(0L),
+             canSeek = true,
+             sessionId = session.id,
+         )
+@@ -474,12 +505,24 @@ object SsdpCastClient {
+             )
+         }.onFailure { if (it is CancellationException) throw it }.getOrNull()
+ 
+-        if (transportState == null && positionInfo == null) return
+-        val normalizedState = transportState.orEmpty().uppercase()
++        val nowMs = SystemClock.elapsedRealtime()
++        if (transportState == null && positionInfo == null) {
++            // 电视关机或断网：不再当成播放中，否则保活服务会一直占用唤醒锁。
++            if (nowMs - session.lastResponseAtMs >= UNREACHABLE_TIMEOUT_MS) {
++                updatePlaybackState(session) { it.copy(isPlaying = false, isBuffering = false) }
++            }
++            return
++        }
++        session.lastResponseAtMs = nowMs
++        val normalizedState = transportState.orEmpty().trim().uppercase()
++        val ended = session.endDetector.update(
++            normalizedState, positionInfo?.positionMs, positionInfo?.durationMs, nowMs,
++        )
+         updatePlaybackState(session) { current ->
+             current.copy(
+-                isPlaying = normalizedState == "PLAYING" ||
+-                    (transportState == null && current.isPlaying),
++                isPlaying = !ended && (normalizedState == "PLAYING" ||
++                    (transportState == null && current.isPlaying)),
++                isEnded = ended,
+                 isBuffering = normalizedState == "TRANSITIONING",
+                 currentPositionMs = positionInfo?.positionMs ?: current.currentPositionMs,
+                 durationMs = positionInfo?.durationMs?.takeIf { it > 0L } ?: current.durationMs,
+@@ -522,22 +565,37 @@ object SsdpCastClient {
          )
      }
  
@@ -277,14 +732,15 @@ index 9e07573..d19380f 100644
              </DIDL-Lite>
          """.trimIndent()
 diff --git a/app/src/main/java/com/android/purebilibili/feature/plugin/dlna/DlnaCastPlugin.kt b/app/src/main/java/com/android/purebilibili/feature/plugin/dlna/DlnaCastPlugin.kt
-index 9cc9f86..0ae5b18 100644
+index 9cc9f86..257246e 100644
 --- a/app/src/main/java/com/android/purebilibili/feature/plugin/dlna/DlnaCastPlugin.kt
 +++ b/app/src/main/java/com/android/purebilibili/feature/plugin/dlna/DlnaCastPlugin.kt
-@@ -208,6 +208,7 @@ class DlnaCastPlugin : BuiltinPlugin, CastPluginApi {
+@@ -208,6 +208,8 @@ class DlnaCastPlugin : BuiltinPlugin, CastPluginApi {
                      startPositionMs = media.startPositionMs,
                      autoplay = media.autoplay,
                      contentType = media.contentType,
 +                    subtitleVttUrl = media.subtitles.firstOrNull { it.id == media.activeSubtitleId }?.url,
++                    durationMs = media.durationMs,
                  )
              }
              null -> Result.failure(IllegalArgumentException(localizedString(R.string.w15_dlna_unknown_dev_fmt, "未知的 DLNA 设备: ${route.routeId}", route.routeId)))
@@ -678,12 +1134,302 @@ index 0000000..3dd8d97
 +            .build()
 +    }
 +}
+diff --git a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/CastEpisodeQueue.kt b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/CastEpisodeQueue.kt
+new file mode 100644
+index 0000000..b99fd7d
+--- /dev/null
++++ b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/CastEpisodeQueue.kt
+@@ -0,0 +1,284 @@
++package com.android.purebilibili.feature.video.ui.overlay
++
++import android.content.Context
++import com.android.purebilibili.core.coroutines.AppScope
++import com.android.purebilibili.core.lifecycle.backgroundStateFlow
++import com.android.purebilibili.core.subtitle.mapPlayerInfoSubtitleTracks
++import com.android.purebilibili.core.subtitle.resolveDefaultSubtitleLanguages
++import com.android.purebilibili.core.util.Logger
++import com.android.purebilibili.data.repository.BangumiRepository
++import com.android.purebilibili.data.repository.SubtitleContentRepository
++import com.android.purebilibili.data.repository.VideoRepository
++import com.android.purebilibili.feature.cast.LocalProxyServer
++import com.android.purebilibili.feature.video.playback.next.episodesInPublishOrder
++import com.android.purebilibili.plugin.sdk.CastPluginApi
++import com.android.purebilibili.plugin.sdk.CastPluginMediaRequest
++import com.android.purebilibili.plugin.sdk.CastPluginRoute
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.ExperimentalCoroutinesApi
++import kotlinx.coroutines.delay
++import kotlinx.coroutines.flow.Flow
++import kotlinx.coroutines.flow.MutableStateFlow
++import kotlinx.coroutines.flow.StateFlow
++import kotlinx.coroutines.flow.asStateFlow
++import kotlinx.coroutines.flow.collectLatest
++import kotlinx.coroutines.flow.combine
++import kotlinx.coroutines.flow.distinctUntilChanged
++import kotlinx.coroutines.flow.first
++import kotlinx.coroutines.flow.map
++import kotlinx.coroutines.flow.update
++import kotlinx.coroutines.launch
++import kotlinx.coroutines.sync.Mutex
++import kotlinx.coroutines.sync.withLock
++import kotlinx.coroutines.withTimeoutOrNull
++
++/** 与手机上「下一集」按钮同一套顺序；[enabled] 为 false 表示播完就停。 */
++internal data class CastNavigation(
++    val pages: List<PiliEpisodeNavigationEntry> = emptyList(),
++    val outer: List<PiliEpisodeNavigationEntry> = emptyList(),
++    val related: List<PiliEpisodeNavigationEntry> = emptyList(),
++    val externalPlaylist: List<PiliEpisodeNavigationEntry>? = null,
++    val reversePages: Boolean = false,
++    val reverseOuter: Boolean = false,
++    val loop: Boolean = false,
++    val autoContinue: Boolean = false,
++    val enabled: Boolean = true,
++) {
++    fun resolve(bvid: String, cid: Long, forward: Boolean): PiliEpisodeNavigationEntry? =
++        resolvePiliEpisodeNavigation(
++            pages, outer, related, externalPlaylist, bvid, cid,
++            forward = forward, reversePages = reversePages, reverseOuter = reverseOuter,
++            loop = loop, autoContinue = autoContinue,
++        )
++
++    fun next(bvid: String, cid: Long): PiliEpisodeNavigationEntry? =
++        if (enabled) resolve(bvid, cid, forward = true) else null
++}
++
++/** 正在电视上的这一集，以及不靠播放器页面也能接下一集所需的资料。 */
++internal data class CastQueueSession(
++    val plugin: CastPluginApi,
++    val route: CastPluginRoute,
++    val bvid: String,
++    val cid: Long,
++    val aid: Long = 0L,
++    val epId: Long = 0L,
++    val title: String = "",
++    val creator: String = "",
++    val quality: Int = 0,
++    val subtitleId: String? = null,
++    /** 电视字幕的语言；null 表示字幕是关的。 */
++    val subtitleLanguage: String? = null,
++    val navigation: CastNavigation = CastNavigation(),
++    /** 页面没参与就换了集，回到页面时要跟上电视。 */
++    val movedWithoutPhone: Boolean = false,
++)
++
++internal data class CastQueueEpisode(
++    val aid: Long,
++    val cid: Long,
++    val epId: Long,
++    val title: String,
++    val creator: String,
++    val media: CastMediaResolution,
++    val subtitles: CastSubtitleChoice,
++    val navigation: CastNavigation,
++)
++
++/**
++ * 锁屏或离开播放页后 Compose 不再重组，页面无法把下一集送到电视，改由这里接手。
++ * 页面和这里都在 [castLock] 内投屏，并以 [session] 的 cid 判断电视是否已经在播目标集，避免重复投送。
++ */
++internal class CastEpisodeQueue(
++    private val scope: CoroutineScope,
++    private val background: Flow<Boolean>,
++    private val loadEpisode: suspend (Context, CastQueueSession, PiliEpisodeNavigationEntry) -> CastQueueEpisode?,
++    private val pageGraceMs: Long = 10_000L,
++    private val retryDelayMs: Long = 5_000L,
++) {
++    val castLock = Mutex()
++    private val _session = MutableStateFlow<CastQueueSession?>(null)
++    val session: StateFlow<CastQueueSession?> = _session.asStateFlow()
++    private val attachedPages = MutableStateFlow(0)
++    private var started = false
++
++    fun attachPage() = attachedPages.update { it + 1 }
++    fun detachPage() = attachedPages.update { it - 1 }
++
++    fun onPageCast(context: Context, session: CastQueueSession) {
++        _session.value = session
++        start(context.applicationContext ?: context)
++    }
++
++    /** 只在电视仍播着 [cid] 时更新，避免用旧页面的资料盖掉新的一集。 */
++    fun updateFromPage(cid: Long, transform: (CastQueueSession) -> CastQueueSession) =
++        _session.update { current -> if (current?.cid == cid) transform(current) else current }
++
++    @OptIn(ExperimentalCoroutinesApi::class)
++    private fun start(context: Context) {
++        if (started) return
++        started = true
++        scope.launch {
++            _session.map { it?.plugin }.distinctUntilChanged().collectLatest { plugin ->
++                if (plugin == null) return@collectLatest
++                plugin.playbackState
++                    .map { state -> Triple(state.isActive || state.isEnded, state.isEnded, state.sessionId) }
++                    .distinctUntilChanged()
++                    .collect { (alive, ended, _) ->
++                        if (!alive) {
++                            _session.update { if (it?.plugin === plugin) null else it }
++                        } else if (ended) {
++                            advanceWhenPageCannot(context, plugin)
++                        }
++                    }
++            }
++        }
++    }
++
++    private suspend fun advanceWhenPageCannot(context: Context, plugin: CastPluginApi) {
++        val finished = _session.value ?: return
++        // 页面在前台时由页面换集；超过时间没换成就接手。
++        withTimeoutOrNull(pageGraceMs) {
++            combine(background, attachedPages, plugin.playbackState) { inBackground, pages, state ->
++                inBackground || pages <= 0 || !state.isEnded
++            }.first { it }
++        }
++        repeat(MAX_ATTEMPTS) { attempt ->
++            if (attempt > 0) delay(retryDelayMs)
++            val done = castLock.withLock {
++                val current = _session.value
++                if (current == null || current.cid != finished.cid || !plugin.playbackState.value.isEnded) return
++                val target = current.navigation.next(current.bvid, current.cid) ?: return
++                try {
++                    castNext(context, current, target)
++                } catch (cancelled: CancellationException) {
++                    throw cancelled
++                } catch (error: Exception) {
++                    Logger.w(TAG, "advance to ${target.bvid}/${target.cid} failed: ${error.message}")
++                    false
++                }
++            }
++            if (done) return
++        }
++    }
++
++    private suspend fun castNext(
++        context: Context,
++        current: CastQueueSession,
++        target: PiliEpisodeNavigationEntry,
++    ): Boolean {
++        val episode = loadEpisode(context, current, target) ?: return false
++        val plan = prepareCastSubtitlePlan(context, episode.subtitles)
++        val request = CastPluginMediaRequest(
++            url = if (plan.tracks.isEmpty()) episode.media.url else LocalProxyServer.ensureProxied(context, episode.media.url),
++            title = episode.title,
++            creator = episode.creator,
++            contentType = episode.media.contentType,
++            subtitles = plan.tracks,
++            activeSubtitleId = plan.activeId,
++            durationMs = episode.media.durationMs,
++        )
++        // 载入期间用户可能已经停止投屏。
++        if (!current.plugin.playbackState.value.isEnded) return true
++        current.plugin.cast(context, current.route, request).getOrThrow()
++        _session.value = current.copy(
++            bvid = target.bvid,
++            aid = episode.aid,
++            cid = episode.cid,
++            epId = episode.epId,
++            title = episode.title,
++            creator = episode.creator,
++            subtitleId = plan.requestedId,
++            navigation = episode.navigation,
++            movedWithoutPhone = true,
++        )
++        return true
++    }
++
++    companion object {
++        private const val TAG = "CastEpisodeQueue"
++        private const val MAX_ATTEMPTS = 4
++
++        val shared by lazy {
++            CastEpisodeQueue(AppScope.mainScope, backgroundStateFlow(), ::loadCastQueueEpisode)
++        }
++    }
++}
++
++/** 换集后沿用同一种语言；找不到就用 App 默认会选的那条。 */
++internal fun selectCastSubtitle(choice: CastSubtitleChoice, language: String?, defaultId: String?): CastSubtitleChoice {
++    if (language == null) return choice.copy(selectedId = null)
++    val selected = choice.sources.firstOrNull { it.id == defaultId && it.language == language }
++        ?: choice.sources.firstOrNull { it.language == language }
++        ?: choice.sources.firstOrNull { it.id == defaultId }
++    return choice.copy(selectedId = selected?.id)
++}
++
++private suspend fun loadSubtitleChoice(bvid: String, cid: Long, language: String?): CastSubtitleChoice {
++    val info = SubtitleContentRepository.playerInfo(bvid, cid).getOrNull()
++    val tracks = mapPlayerInfoSubtitleTracks(info?.subtitle?.subtitles.orEmpty())
++    val defaultLanguage = resolveDefaultSubtitleLanguages(tracks).primaryLanguage
++    return selectCastSubtitle(
++        choice = CastSubtitleChoice(resolveCastSubtitleSources(tracks)),
++        language = language,
++        defaultId = tracks.firstOrNull { it.lan == defaultLanguage }?.trackKey,
++    )
++}
++
++internal suspend fun loadCastQueueEpisode(
++    context: Context,
++    current: CastQueueSession,
++    target: PiliEpisodeNavigationEntry,
++): CastQueueEpisode? {
++    if (current.epId > 0L) {
++        val detail = BangumiRepository.getSeasonDetail(epId = current.epId).getOrThrow()
++        val episode = (detail.episodes.orEmpty() + detail.section.orEmpty().flatMap { it.episodes.orEmpty() })
++            .firstOrNull { it.cid == target.cid } ?: return null
++        return CastQueueEpisode(
++            aid = episode.aid,
++            cid = episode.cid,
++            epId = episode.id,
++            title = listOf(detail.title, episode.title, episode.longTitle).filter { it.isNotBlank() }.joinToString(" "),
++            creator = "",
++            media = resolveCastPlayUrl(context, episode.aid, episode.cid, current.quality, "", episode.id) ?: return null,
++            subtitles = loadSubtitleChoice(episode.bvid, episode.cid, current.subtitleLanguage),
++            navigation = current.navigation,
++        )
++    }
++    if (target.bvid == current.bvid && target.cid > 0L && current.aid > 0L) {
++        // 同一部影片的分 P 只差 cid，不必再查一次影片资料。
++        return CastQueueEpisode(
++            aid = current.aid,
++            cid = target.cid,
++            epId = 0L,
++            title = current.title,
++            creator = current.creator,
++            media = resolveCastPlayUrl(context, current.aid, target.cid, current.quality, "") ?: return null,
++            subtitles = loadSubtitleChoice(target.bvid, target.cid, current.subtitleLanguage),
++            navigation = current.navigation,
++        )
++    }
++    val info = VideoRepository.getVideoInfoOnly(target.bvid, requestedCid = target.cid).getOrThrow()
++    val cid = target.cid.takeIf { it > 0L } ?: info.cid
++    val navigation = current.navigation.copy(
++        pages = info.pages.takeIf { it.size > 1 }.orEmpty()
++            .mapIndexed { index, page -> PiliEpisodeNavigationEntry(target.bvid, page.cid, index) },
++        outer = if (current.navigation.externalPlaylist != null) emptyList() else {
++            info.ugc_season?.episodesInPublishOrder().orEmpty().map { PiliEpisodeNavigationEntry(it.bvid, it.cid) }
++        },
++        related = if (!current.navigation.autoContinue || current.navigation.externalPlaylist != null) emptyList() else {
++            VideoRepository.getRelatedVideos(target.bvid).map { PiliEpisodeNavigationEntry(it.bvid, 0L) }
++        },
++    )
++    return CastQueueEpisode(
++        aid = info.aid,
++        cid = cid,
++        epId = 0L,
++        title = info.title,
++        creator = info.owner.name,
++        media = resolveCastPlayUrl(context, info.aid, cid, current.quality, "") ?: return null,
++        subtitles = loadSubtitleChoice(target.bvid, cid, current.subtitleLanguage),
++        navigation = navigation,
++    )
++}
 diff --git a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/CastSubtitlePolicy.kt b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/CastSubtitlePolicy.kt
 new file mode 100644
-index 0000000..b52fe84
+index 0000000..6d4bbd0
 --- /dev/null
 +++ b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/CastSubtitlePolicy.kt
-@@ -0,0 +1,78 @@
+@@ -0,0 +1,81 @@
 +package com.android.purebilibili.feature.video.ui.overlay
 +
 +import android.content.Context
@@ -711,12 +1457,8 @@ index 0000000..b52fe84
 +    val selectedId: String? = null,
 +)
 +
-+internal fun resolveCastSubtitleChoice(
-+    controls: SubtitleControlUiState,
-+    nativeTracks: List<SubtitleTrackMeta>,
-+    importedTracks: List<ImportedSubtitleTrack> = emptyList(),
-+): CastSubtitleChoice {
-+    val sources = nativeTracks
++internal fun resolveCastSubtitleSources(nativeTracks: List<SubtitleTrackMeta>): List<CastSubtitleSource> =
++    nativeTracks
 +        .filter { track -> listOf("//", "http://", "https://").any { track.subtitleUrl.trim().startsWith(it) } }
 +        .distinctBy { it.trackKey }
 +        .map { track ->
@@ -726,7 +1468,14 @@ index 0000000..b52fe84
 +                language = track.lan.removePrefix("ai-").ifBlank { "zh" },
 +                label = track.lanDoc.ifBlank { "AI 字幕" },
 +            )
-+        } + importedTracks.map { CastSubtitleSource(it.key, it.key, "zh", it.name, it.cues) }
++        }
++
++internal fun resolveCastSubtitleChoice(
++    controls: SubtitleControlUiState,
++    nativeTracks: List<SubtitleTrackMeta>,
++    importedTracks: List<ImportedSubtitleTrack> = emptyList(),
++): CastSubtitleChoice {
++    val sources = resolveCastSubtitleSources(nativeTracks) + importedTracks.map { CastSubtitleSource(it.key, it.key, "zh", it.name, it.cues) }
 +    if (!controls.enabled) return CastSubtitleChoice(sources)
 +    val selected = controls.trackOptions.firstOrNull { it.selected }
 +    // 电视一次只能显示一条文本轨：双语时送主字幕，只看副字幕时送副字幕。
@@ -763,7 +1512,7 @@ index 0000000..b52fe84
 +        )
 +    }
 diff --git a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
-index 31ac4ef..2405a75 100644
+index 31ac4ef..3465cac 100644
 --- a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
 +++ b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
 @@ -1,6 +1,7 @@
@@ -783,7 +1532,29 @@ index 31ac4ef..2405a75 100644
  import kotlinx.coroutines.Dispatchers
  
  import androidx.compose.ui.platform.LocalContext
-@@ -266,7 +269,7 @@ internal fun shouldReloadActiveCastAfterMediaSourceChange(
+@@ -190,6 +193,12 @@ import com.android.purebilibili.plugin.sdk.CastPluginMediaRequest
+ import com.android.purebilibili.plugin.sdk.CastPluginRoute
+ import com.android.purebilibili.plugin.sdk.CastPluginPlaybackState
+ import com.android.purebilibili.feature.cast.LocalProxyServer
++import com.android.purebilibili.core.store.TokenManager
++import androidx.lifecycle.compose.currentStateAsState
++import androidx.lifecycle.Lifecycle
++import androidx.lifecycle.compose.LocalLifecycleOwner
++import kotlinx.coroutines.NonCancellable
++import kotlinx.coroutines.sync.withLock
+ import androidx.compose.animation.core.LinearEasing
+ import androidx.compose.animation.core.animateFloatAsState
+ import androidx.compose.foundation.Canvas
+@@ -229,7 +238,7 @@ internal fun shouldConsumeBackgroundGesturesForEndDrawer(
+ 
+ internal fun shouldDismissCastDialogOnUrlFailure(castUrl: String?): Boolean = castUrl.isNullOrBlank()
+ 
+-internal data class CastMediaResolution(val url: String, val contentType: String)
++internal data class CastMediaResolution(val url: String, val contentType: String, val durationMs: Long = 0L)
+ 
+ internal fun resolveEffectivePlayerProgress(
+     localProgress: PlayerProgress,
+@@ -266,7 +275,7 @@ internal fun shouldReloadActiveCastAfterMediaSourceChange(
      currentSignature: CastMediaSourceSignature,
      lastCastSignature: CastMediaSourceSignature?
  ): Boolean {
@@ -792,7 +1563,25 @@ index 31ac4ef..2405a75 100644
      return currentSignature != lastCastSignature
  }
  
-@@ -601,7 +604,23 @@ private fun VideoPlayerOverlayContent(
+@@ -300,7 +309,7 @@ internal suspend fun resolveCastPlayUrl(
+                 segment.backupUrl?.firstOrNull { it.isNotBlank() }
+             }
+         if (!durlUrl.isNullOrBlank()) {
+-            return@withContext CastMediaResolution(url = durlUrl, contentType = "video/mp4")
++            return@withContext CastMediaResolution(url = durlUrl, contentType = "video/mp4", durationMs = tvData.timelength)
+         }
+ 
+         val dash = tvData.dash
+@@ -328,7 +337,7 @@ internal suspend fun resolveCastPlayUrl(
+                     LocalProxyServer.registerDashManifest(context, manifest)
+                 }.getOrNull()
+                 if (!manifestUrl.isNullOrBlank()) {
+-                    return@withContext CastMediaResolution(url = manifestUrl, contentType = LocalProxyServer.DASH_CONTENT_TYPE)
++                    return@withContext CastMediaResolution(manifestUrl, LocalProxyServer.DASH_CONTENT_TYPE, durationMs)
+                 }
+             }
+         }
+@@ -601,7 +610,23 @@ private fun VideoPlayerOverlayContent(
          acquisitionActive = state.nativeSubtitleAcquisitionActive,
      )
      val subtitleControlState = subtitleTools.controls
@@ -817,7 +1606,7 @@ index 31ac4ef..2405a75 100644
      val doubleTapLikeEnabled = state.doubleTapLikeEnabled
      val onDoubleTapLike = actions.onDoubleTapLike
      val currentAspectRatio = state.currentAspectRatio
-@@ -1125,6 +1144,7 @@ private fun VideoPlayerOverlayContent(
+@@ -1125,6 +1150,7 @@ private fun VideoPlayerOverlayContent(
      val latestCastTitle by rememberUpdatedState(videoTitle)
      val latestCastOwnerName by rememberUpdatedState(videoOwnerName)
      val latestCastPlayer by rememberUpdatedState(player)
@@ -825,7 +1614,7 @@ index 31ac4ef..2405a75 100644
      DisposableEffect(Unit) {
          val unregister = com.android.purebilibili.feature.cast.OutputSwitcherRouteBridge
              .registerDlnaHandoffHandler { dlnaTarget ->
-@@ -1142,6 +1162,7 @@ private fun VideoPlayerOverlayContent(
+@@ -1142,6 +1168,7 @@ private fun VideoPlayerOverlayContent(
                  val startPositionMs = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
                      latestCastPlayer.currentPosition.coerceAtLeast(0L)
                  }
@@ -833,7 +1622,7 @@ index 31ac4ef..2405a75 100644
                  val device = com.android.purebilibili.feature.cast.SsdpDiscovery.SsdpDevice(
                      location = dlnaTarget.location,
                      server = dlnaTarget.friendlyName,
-@@ -1150,7 +1171,12 @@ private fun VideoPlayerOverlayContent(
+@@ -1150,12 +1177,18 @@ private fun VideoPlayerOverlayContent(
                  )
                  val castResult = com.android.purebilibili.feature.cast.SsdpCastClient.cast(
                      device = device,
@@ -847,7 +1636,48 @@ index 31ac4ef..2405a75 100644
                      title = latestCastTitle,
                      creator = latestCastOwnerName,
                      startPositionMs = startPositionMs,
-@@ -2235,6 +2261,17 @@ private fun VideoPlayerOverlayContent(
+                     autoplay = true,
+                     contentType = resolution.contentType,
++                    durationMs = resolution.durationMs,
+                 )
+                 if (castResult.isSuccess) {
+                     kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main.immediate) {
+@@ -1391,19 +1424,22 @@ private fun VideoPlayerOverlayContent(
+         }
+     }
+ 
++    val episodeNavigation = CastNavigation(
++        pages = navigationPages,
++        outer = navigationOuter,
++        related = navigationRelated,
++        externalPlaylist = navigationExternalPlaylist,
++        reversePages = pages.size > 1 && collectionSession.isReversed,
++        reverseOuter = outerReversed,
++        loop = playbackCompletionBehavior == PlaybackCompletionBehavior.LOOP_PLAYLIST,
++        autoContinue = playbackCompletionBehavior == PlaybackCompletionBehavior.CONTINUE_CURRENT_LOGIC,
++        enabled = playbackCompletionBehavior != PlaybackCompletionBehavior.STOP_AFTER_CURRENT &&
++            playbackCompletionBehavior != PlaybackCompletionBehavior.REPEAT_ONE,
++    )
++
+     fun navigateEpisode(forward: Boolean) {
+-        val target = resolvePiliEpisodeNavigation(
+-            pages = navigationPages,
+-            outer = navigationOuter,
+-            related = navigationRelated,
+-            externalPlaylist = navigationExternalPlaylist,
+-            currentBvid = bvid,
+-            currentCid = cid.takeIf { it > 0 } ?: pages.getOrNull(currentPageIndex)?.cid ?: 0L,
+-            forward = forward,
+-            reversePages = pages.size > 1 && collectionSession.isReversed,
+-            reverseOuter = outerReversed,
+-            loop = playbackCompletionBehavior == PlaybackCompletionBehavior.LOOP_PLAYLIST,
+-            autoContinue = playbackCompletionBehavior == PlaybackCompletionBehavior.CONTINUE_CURRENT_LOGIC,
++        val target = episodeNavigation.resolve(
++            bvid, cid.takeIf { it > 0 } ?: pages.getOrNull(currentPageIndex)?.cid ?: 0L, forward,
+         )
+         if (target == null) {
+             AppStatusPillBus.showOrToast(context, context.getString(if (forward) R.string.vp_ov_last_episode else R.string.vp_ov_first_episode))
+@@ -2235,6 +2271,19 @@ private fun VideoPlayerOverlayContent(
              activeCastRouteState = activeCastRouteState,
              lastCastMediaSignatureState = lastCastMediaSignatureState,
              lastCastMediaUrlState = lastCastMediaUrlState,
@@ -855,28 +1685,32 @@ index 31ac4ef..2405a75 100644
 +            subtitleChoice = castSubtitleChoice,
 +            castCcEnabledState = castCcEnabledState,
 +            onSubtitleDisplayModeChange = subtitleTools.callbacks.onDisplayModeChange,
-+            onCastPlaybackEnded = {
-+                if (playbackCompletionBehavior != PlaybackCompletionBehavior.STOP_AFTER_CURRENT &&
-+                    playbackCompletionBehavior != PlaybackCompletionBehavior.REPEAT_ONE
-+                ) {
-+                    navigateEpisode(forward = true)
-+                }
++            bvid = bvid,
++            navigation = episodeNavigation,
++            onCastPlaybackEnded = { if (episodeNavigation.enabled) navigateEpisode(forward = true) },
++            onFollowCastEpisode = { targetBvid, targetCid ->
++                val pageIndex = navigationPages.firstOrNull { it.cid == targetCid }?.pageIndex
++                if (pageIndex != null) onPageSelect(pageIndex)
++                else onDrawerVideoClick(targetBvid,
++                    com.android.purebilibili.feature.video.screen.buildVideoNavigationOptions(targetCid = targetCid))
 +            },
          )
  
  
-@@ -4646,6 +4683,10 @@ internal fun PlaybackCdnDiagnosticsSheet(
+@@ -4646,6 +4695,12 @@ internal fun PlaybackCdnDiagnosticsSheet(
      }
  }
  
 +private const val CAST_SUBTITLE_WAIT_MS = 3_000L
 +private const val CAST_SUBTITLE_SETTLE_MS = 400L
 +
-+/** 优先中文轨；插件字幕等非 http(s) 地址无法由本地代理转换，需排除。 */
++/** 接回已在播的投屏时使用，与任何实际播放源都不相同。 */
++private val CAST_ADOPTED_SIGNATURE = CastMediaSourceSignature(aid = 0L, cid = -1L, quality = 0, videoUrl = "")
++
  @Composable
  internal fun PlayerCastPlaybackHost(
      player: Player,
-@@ -4666,6 +4707,11 @@ internal fun PlayerCastPlaybackHost(
+@@ -4666,6 +4721,16 @@ internal fun PlayerCastPlaybackHost(
      activeCastRouteState: MutableState<CastPluginRoute?>,
      lastCastMediaSignatureState: MutableState<CastMediaSourceSignature?>,
      lastCastMediaUrlState: MutableState<String?>,
@@ -884,11 +1718,16 @@ index 31ac4ef..2405a75 100644
 +    subtitleChoice: CastSubtitleChoice = CastSubtitleChoice(),
 +    castCcEnabledState: MutableState<Boolean?> = remember { mutableStateOf(null) },
 +    onSubtitleDisplayModeChange: (SubtitleDisplayMode) -> Unit = {},
++    bvid: String = "",
++    navigation: CastNavigation = CastNavigation(),
++    queue: CastEpisodeQueue = CastEpisodeQueue.shared,
 +    onCastPlaybackEnded: () -> Unit = {},
++    /** 电视已经自己换到别的集，让页面跟上。 */
++    onFollowCastEpisode: (bvid: String, cid: Long) -> Unit = { _, _ -> },
  ) {
      val context = LocalContext.current
      var showCastDialog by showCastDialogState
-@@ -4677,6 +4723,71 @@ internal fun PlayerCastPlaybackHost(
+@@ -4677,6 +4742,145 @@ internal fun PlayerCastPlaybackHost(
      val currentCastSignature = remember(currentAid, cid, currentQuality, currentVideoUrl, currentAudioUrl) {
          buildCastMediaSourceSignature(currentAid, cid, currentQuality, currentVideoUrl, currentAudioUrl)
      }
@@ -898,16 +1737,23 @@ index 31ac4ef..2405a75 100644
 +    var lastCastSubtitleId by remember { mutableStateOf<String?>(null) }
 +    val importedSubtitleSelected = subtitleChoice.sources.any { it.id == subtitleChoice.selectedId && it.cues != null }
 +
++    // 只订阅结束状态，避免每秒的进度更新触发重组。
++    val castEndKey by remember(pluginPlaybackState) {
++        derivedStateOf { pluginPlaybackState.value.isEnded to pluginPlaybackState.value.sessionId }
++    }
++    // Google Cast 播完时 isActive 会变成 false，但换下一集前投屏并没有结束。
++    val castSessionAlive = isRemotePlaybackActive || castEndKey.first
++
 +    // 换集后手机 CC 会回到「自动启用字幕」的默认值（预设关闭），投屏期间沿用用户的开关。
 +    LaunchedEffect(
-+        activeCastPlugin, isRemotePlaybackActive, castCcEnabled, importedSubtitleSelected,
++        activeCastPlugin, castSessionAlive, castCcEnabled, importedSubtitleSelected,
 +        subtitleControls.trackAvailable, subtitleControls.enabled,
 +    ) {
 +        if (activeCastPlugin == null) {
 +            castCcEnabled = null
 +            return@LaunchedEffect
 +        }
-+        if (!isRemotePlaybackActive || !subtitleControls.trackAvailable) return@LaunchedEffect
++        if (!castSessionAlive || !subtitleControls.trackAvailable) return@LaunchedEffect
 +        val wanted = castCcEnabled
 +        if (wanted == null || importedSubtitleSelected) {
 +            castCcEnabled = subtitleControls.enabled
@@ -941,16 +1787,83 @@ index 31ac4ef..2405a75 100644
 +        autoplay = autoplay,
 +        subtitles = plan.tracks,
 +        activeSubtitleId = plan.activeId,
++        durationMs = resolution.durationMs,
 +    )
-+    val handledCastEndCidState = remember { mutableStateOf<Long?>(null) }
-+    // 只订阅结束状态，避免每秒的进度更新触发重组。
-+    val castEndKey by remember(pluginPlaybackState) {
-+        derivedStateOf { pluginPlaybackState.value.isEnded to pluginPlaybackState.value.sessionId }
++
++    val queued by queue.session.collectAsStateWithLifecycle()
++    fun tvMovedToAnotherEpisode(): Boolean =
++        queue.session.value.let { it != null && it.plugin === activeCastPlugin && it.cid != cid }
++    fun publishToQueue(plugin: CastPluginApi, route: CastPluginRoute, plan: CastSubtitlePlan) {
++        queue.onPageCast(
++            context,
++            CastQueueSession(
++                plugin = plugin,
++                route = route,
++                bvid = bvid,
++                cid = cid,
++                aid = currentAid,
++                epId = currentEpId,
++                title = videoTitle,
++                creator = videoOwnerName,
++                quality = currentQuality,
++                subtitleId = plan.requestedId,
++                subtitleLanguage = plan.tracks.firstOrNull { it.id == plan.requestedId }?.language,
++                navigation = navigation,
++            ),
++        )
 +    }
-+    LaunchedEffect(castEndKey, cid, activeCastPlugin, lastCastMediaSignature) {
++    DisposableEffect(activeCastPlugin) {
++        val attached = activeCastPlugin != null
++        if (attached) queue.attachPage()
++        onDispose { if (attached) queue.detachPage() }
++    }
++    // 打开的正好是电视在播的那一集：接回遥控，手机不再自己播一份。
++    LaunchedEffect(queued, cid, activeCastPlugin) {
++        val session = queued ?: return@LaunchedEffect
++        val state = session.plugin.playbackState.value
++        if (activeCastPlugin != null || session.cid != cid || !state.isActive || state.isEnded) return@LaunchedEffect
++        castCcEnabled = session.subtitleLanguage != null
++        lastCastMediaSignature = CAST_ADOPTED_SIGNATURE
++        activeCastRoute = session.route
++        activeCastPlugin = session.plugin
++    }
++    LaunchedEffect(queued?.cid, queued?.movedWithoutPhone, cid, activeCastPlugin) {
++        val session = queued ?: return@LaunchedEffect
++        if (activeCastPlugin === session.plugin && session.movedWithoutPhone && session.cid != cid) {
++            onFollowCastEpisode(session.bvid, session.cid)
++        }
++    }
++    LaunchedEffect(navigation, currentQuality, lastCastMediaSignature, queued?.cid) {
++        if (lastCastMediaSignature?.cid == cid) {
++            queue.updateFromPage(cid) {
++                it.copy(
++                    bvid = bvid, aid = currentAid, epId = currentEpId, title = videoTitle, creator = videoOwnerName,
++                    navigation = navigation, quality = currentQuality, movedWithoutPhone = false,
++                )
++            }
++        }
++    }
++    // 投屏期间声音只从电视出来；换集时本地播放器会自动起播。
++    DisposableEffect(player, activeCastPlugin, castSessionAlive) {
++        if (activeCastPlugin == null || !castSessionAlive) return@DisposableEffect onDispose { }
++        val listener = object : Player.Listener {
++            override fun onIsPlayingChanged(isPlaying: Boolean) {
++                if (isPlaying) player.pause()
++            }
++        }
++        player.addListener(listener)
++        if (player.isPlaying) player.pause()
++        onDispose { player.removeListener(listener) }
++    }
++    val handledCastEndCidState = remember { mutableStateOf<Long?>(null) }
++    // 页面不可见时拿不到新一集的数据，换集交给队列，否则两边会抢着换。
++    val lifecycleState by LocalLifecycleOwner.current.lifecycle.currentStateAsState()
++    val pageVisible = lifecycleState.isAtLeast(Lifecycle.State.STARTED)
++    LaunchedEffect(castEndKey, cid, activeCastPlugin, lastCastMediaSignature, pageVisible) {
++        if (!pageVisible) return@LaunchedEffect
 +        val snapshot = pluginPlaybackState.value
 +        val isCurrentEpisodeCast = lastCastMediaSignature?.cid == cid
-+        if (activeCastPlugin != null && isCurrentEpisodeCast && snapshot.isEnded && handledCastEndCidState.value != cid) {
++        if (activeCastPlugin != null && isCurrentEpisodeCast && !tvMovedToAnotherEpisode() && snapshot.isEnded && handledCastEndCidState.value != cid) {
 +            handledCastEndCidState.value = cid
 +            onCastPlaybackEnded()
 +        } else if (!snapshot.isEnded && handledCastEndCidState.value == cid) {
@@ -960,7 +1873,7 @@ index 31ac4ef..2405a75 100644
      if (showCastDialog) {
          CastDevicePicker(nativePickerTheme) {
              DeviceListDialog(
-@@ -4706,14 +4817,8 @@ internal fun PlayerCastPlaybackHost(
+@@ -4706,14 +4910,8 @@ internal fun PlayerCastPlaybackHost(
                              )
                              return@launch
                          }
@@ -977,7 +1890,7 @@ index 31ac4ef..2405a75 100644
                          val result = plugin.cast(context, route, mediaRequest)
                          if (result.isSuccess) {
                              val state = plugin.playbackState.value
-@@ -4721,8 +4826,9 @@ internal fun PlayerCastPlaybackHost(
+@@ -4721,8 +4919,10 @@ internal fun PlayerCastPlaybackHost(
                                  player.pause()
                                  activeCastPlugin = plugin
                                  activeCastRoute = route
@@ -985,15 +1898,18 @@ index 31ac4ef..2405a75 100644
                                  lastCastMediaSignature = currentCastSignature
 -                                lastCastMediaUrl = pluginCastUrl
 +                                lastCastMediaUrl = mediaRequest.url
++                                publishToQueue(plugin, route, subtitlePlan)
                              } else {
                                  activeCastPlugin = null
                                  activeCastRoute = null
-@@ -4731,7 +4837,13 @@ internal fun PlayerCastPlaybackHost(
+@@ -4731,7 +4931,15 @@ internal fun PlayerCastPlaybackHost(
                              }
                          }
                          val message = if (result.isSuccess) {
 -                            context.getString(R.string.vp_ov_cast_sent)
 +                            context.getString(R.string.vp_ov_cast_sent) + when {
++                                subtitlePlan.tracks.isEmpty() && TokenManager.sessDataCache.isNullOrEmpty() ->
++                                    "（沒有字幕：還沒登入 B 站，AI 字幕要登入才有）"
 +                                subtitlePlan.tracks.isEmpty() -> "（這部影片沒有字幕）"
 +                                subtitlePlan.downloadFailed -> "（字幕下載失敗）"
 +                                subtitlePlan.activeId == null && latestSubtitleControls.value.enabled -> "（目前這條字幕不能投到電視）"
@@ -1003,48 +1919,95 @@ index 31ac4ef..2405a75 100644
                          } else {
                              context.getString(R.string.vp_ov_cast_failed, result.exceptionOrNull()?.message ?: context.getString(R.string.plug_unknown_error))
                          }
-@@ -4774,30 +4886,82 @@ internal fun PlayerCastPlaybackHost(
-             return@LaunchedEffect
-         }
- 
--        if (resolution.url == lastCastMediaUrl) {
-+        val subtitlePlan = awaitCastSubtitlePlan()
-+        val isEpisodeSwitch = lastCastMediaSignature?.cid != cid || lastCastMediaSignature?.aid != currentAid
-+        val request = buildCastRequest(
-+            resolution = resolution,
-+            plan = subtitlePlan,
-+            startPositionMs = if (isEpisodeSwitch) 0L else pluginPlaybackState.value.currentPositionMs,
-+            autoplay = if (isEpisodeSwitch) true else pluginPlaybackState.value.isPlaying,
-+        )
-+        if (request.url == lastCastMediaUrl) {
-             lastCastMediaSignature = currentCastSignature
-             return@LaunchedEffect
-         }
- 
--        val request = CastPluginMediaRequest(
--            url = resolution.url,
--            title = videoTitle,
--            creator = videoOwnerName,
--            contentType = resolution.contentType,
--            startPositionMs = pluginPlaybackState.value.currentPositionMs.coerceAtLeast(0L),
--            autoplay = pluginPlaybackState.value.isPlaying
--        )
--
-         val result = plugin.cast(context, route, request)
-         if (result.isSuccess) {
-+            // 换集会让本地播放器自动起播，避免手机与电视同时出声。
-+            player.pause()
-+            lastCastSubtitleId = subtitlePlan.requestedId
-             lastCastMediaSignature = currentCastSignature
--            lastCastMediaUrl = resolution.url
-+            lastCastMediaUrl = request.url
-         } else {
-             AppStatusPillBus.showOrToast(
-                 context,
-                 context.getString(R.string.vp_ov_cast_quality_failed, result.exceptionOrNull()?.message ?: context.getString(R.string.plug_unknown_error)))
-         }
-     }
+@@ -4750,53 +4958,130 @@ internal fun PlayerCastPlaybackHost(
+     LaunchedEffect(currentCastSignature, activeCastPlugin, activeCastRoute, isRemotePlaybackActive) {
+         val plugin = activeCastPlugin ?: return@LaunchedEffect
+         val route = activeCastRoute ?: return@LaunchedEffect
+-        if (!shouldReloadActiveCastAfterMediaSourceChange(
+-                activePluginExists = true,
+-                activeRouteExists = true,
+-                pluginState = pluginPlaybackState.value,
+-                currentSignature = currentCastSignature,
+-                lastCastSignature = lastCastMediaSignature
+-            )) {
+-            return@LaunchedEffect
++        queue.castLock.withLock {
++            if (!shouldReloadActiveCastAfterMediaSourceChange(
++                    activePluginExists = true,
++                    activeRouteExists = true,
++                    pluginState = pluginPlaybackState.value,
++                    currentSignature = currentCastSignature,
++                    lastCastSignature = lastCastMediaSignature
++                )) {
++                return@LaunchedEffect
++            }
++            val onTv = queue.session.value
++            if (onTv?.plugin === plugin && onTv.cid == cid && lastCastMediaSignature?.cid != cid) {
++                // 电视已经在播这一集（页面不在时换的），接手即可，不要重新载入。
++                awaitCastSubtitlePlan()
++                lastCastSubtitleId = onTv.subtitleId
++                lastCastMediaUrl = null
++                lastCastMediaSignature = currentCastSignature
++                return@LaunchedEffect
++            }
 +
++            val resolution = resolveCastPlayUrl(
++                context = context,
++                currentAid = currentAid,
++                cid = cid,
++                currentQuality = currentQuality,
++                currentVideoUrl = currentVideoUrl,
++                currentEpId = currentEpId,
++                currentAudioUrl = currentAudioUrl,
++            )
++            if (resolution == null) {
++                AppStatusPillBus.showOrToast(context, context.getString(R.string.vp_ov_cast_url_failed))
++                return@LaunchedEffect
++            }
++
++            val subtitlePlan = awaitCastSubtitlePlan()
++            val isEpisodeSwitch = lastCastMediaSignature?.cid != cid || lastCastMediaSignature?.aid != currentAid
++            val request = buildCastRequest(
++                resolution = resolution,
++                plan = subtitlePlan,
++                startPositionMs = if (isEpisodeSwitch) 0L else pluginPlaybackState.value.currentPositionMs,
++                autoplay = if (isEpisodeSwitch) true else pluginPlaybackState.value.isPlaying,
++            )
++            if (request.url == lastCastMediaUrl) {
++                lastCastMediaSignature = currentCastSignature
++                return@LaunchedEffect
++            }
++
++            // 投送会改变播放状态而重启本效果；中途取消会漏记结果，让电视重复载入。
++            withContext(NonCancellable) {
++                val result = plugin.cast(context, route, request)
++                if (result.isSuccess) {
++                    lastCastSubtitleId = subtitlePlan.requestedId
++                    lastCastMediaSignature = currentCastSignature
++                    lastCastMediaUrl = request.url
++                    publishToQueue(plugin, route, subtitlePlan)
++                    // 换集会让本地播放器自动起播，避免手机与电视同时出声。
++                    player.pause()
++                } else {
++                    AppStatusPillBus.showOrToast(
++                        context,
++                        context.getString(R.string.vp_ov_cast_quality_failed, result.exceptionOrNull()?.message ?: context.getString(R.string.plug_unknown_error)))
++                }
++            }
+         }
++    }
+ 
+-        val resolution = resolveCastPlayUrl(
+-            context = context,
+-            currentAid = currentAid,
+-            cid = cid,
+-            currentQuality = currentQuality,
+-            currentVideoUrl = currentVideoUrl,
+-            currentEpId = currentEpId,
+-            currentAudioUrl = currentAudioUrl,
+-        )
+-        if (resolution == null) {
+-            AppStatusPillBus.showOrToast(context, context.getString(R.string.vp_ov_cast_url_failed))
 +    // 电视字幕跟随手机 CC；换源期间交给上面的重新投送处理。
 +    LaunchedEffect(
 +        subtitleChoice.selectedId, currentCastSignature, lastCastMediaSignature,
@@ -1054,8 +2017,13 @@ index 31ac4ef..2405a75 100644
 +        val route = activeCastRoute ?: return@LaunchedEffect
 +        val wantedId = subtitleChoice.selectedId
 +        if (!isRemotePlaybackActive || lastCastMediaSignature != currentCastSignature || wantedId == lastCastSubtitleId) {
-+            return@LaunchedEffect
-+        }
+             return@LaunchedEffect
+         }
+-
+-        if (resolution.url == lastCastMediaUrl) {
+-            lastCastMediaSignature = currentCastSignature
++        // 电视已由队列换到别的集，这一页的字幕与它无关。
++        if (tvMovedToAnotherEpisode()) return@LaunchedEffect
 +        // 切换语言时选中项会短暂变化，等它稳定。
 +        delay(CAST_SUBTITLE_SETTLE_MS)
 +        val plan = prepareCastSubtitlePlan(context, latestSubtitleChoice.value)
@@ -1063,8 +2031,19 @@ index 31ac4ef..2405a75 100644
 +        lastCastSubtitleId = plan.requestedId
 +        if (plan.downloadFailed) {
 +            AppStatusPillBus.showOrToast(context, "電視字幕下載失敗")
-+            return@LaunchedEffect
-+        }
+             return@LaunchedEffect
+         }
+-
+-        val request = CastPluginMediaRequest(
+-            url = resolution.url,
+-            title = videoTitle,
+-            creator = videoOwnerName,
+-            contentType = resolution.contentType,
+-            startPositionMs = pluginPlaybackState.value.currentPositionMs.coerceAtLeast(0L),
+-            autoplay = pluginPlaybackState.value.isPlaying
+-        )
+-
+-        val result = plugin.cast(context, route, request)
 +        var result = plugin.selectSubtitle(plan.activeId)
 +        val snapshot = pluginPlaybackState.value
 +        if (result.isFailure && !snapshot.isEnded) {
@@ -1085,6 +2064,20 @@ index 31ac4ef..2405a75 100644
 +                if (result.isSuccess) lastCastMediaUrl = request.url
 +            }
 +        }
+         if (result.isSuccess) {
+-            lastCastMediaSignature = currentCastSignature
+-            lastCastMediaUrl = resolution.url
+-        } else {
+-            AppStatusPillBus.showOrToast(
+-                context,
+-                context.getString(R.string.vp_ov_cast_quality_failed, result.exceptionOrNull()?.message ?: context.getString(R.string.plug_unknown_error)))
++            queue.updateFromPage(cid) {
++                it.copy(
++                    subtitleId = plan.requestedId,
++                    subtitleLanguage = plan.tracks.firstOrNull { track -> track.id == plan.activeId }?.language,
++                )
++            }
+         }
 +        AppStatusPillBus.showOrToast(
 +            context,
 +            when {
@@ -1093,10 +2086,191 @@ index 31ac4ef..2405a75 100644
 +                else -> "電視字幕：${plan.tracks.first { it.id == plan.activeId }.label}"
 +            },
 +        )
-+    }
+     }
  }
  
- @Composable
+diff --git a/app/src/test/java/com/android/purebilibili/feature/cast/DlnaAutoNextTest.kt b/app/src/test/java/com/android/purebilibili/feature/cast/DlnaAutoNextTest.kt
+new file mode 100644
+index 0000000..78c0076
+--- /dev/null
++++ b/app/src/test/java/com/android/purebilibili/feature/cast/DlnaAutoNextTest.kt
+@@ -0,0 +1,176 @@
++package com.android.purebilibili.feature.cast
++
++import android.app.Notification
++import com.android.purebilibili.plugin.sdk.CastPluginPlaybackState
++import fi.iki.elonen.NanoHTTPD
++import java.time.Duration
++import kotlinx.coroutines.runBlocking
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNotNull
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Assume.assumeTrue
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.Robolectric
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.Shadows.shadowOf
++import org.robolectric.shadows.ShadowSystemClock
++
++/** 起一台假的 DLNA 电视，用真正的客户端投屏并轮询。 */
++@RunWith(RobolectricTestRunner::class)
++class DlnaAutoNextTest {
++
++    private class Tv : NanoHTTPD("127.0.0.1", 0) {
++        @Volatile var state = "PLAYING"
++        @Volatile var position = "00:00:03"
++        @Volatile var duration = "00:10:00"
++        val actions = mutableListOf<String>()
++        override fun serve(session: IHTTPSession): Response {
++            if (session.uri == "/desc.xml") {
++                return newFixedLengthResponse(
++                    """<root xmlns="urn:schemas-upnp-org:device-1-0"><device><friendlyName>TV</friendlyName><serviceList><service>
++                    <serviceType>urn:schemas-upnp-org:service:AVTransport:1</serviceType><controlURL>/ctl</controlURL>
++                    </service></serviceList></device></root>""",
++                )
++            }
++            val files = HashMap<String, String>()
++            session.parseBody(files)
++            val action = session.headers["soapaction"].orEmpty().trim('"').substringAfter('#')
++            synchronized(actions) { actions += action }
++            return newFixedLengthResponse(
++                Response.Status.OK, "text/xml",
++                "<r><CurrentTransportState>$state</CurrentTransportState>" +
++                    "<RelTime>$position</RelTime><TrackDuration>$duration</TrackDuration></r>",
++            )
++        }
++        fun polls() = synchronized(actions) { actions.count { it == "GetPositionInfo" } }
++    }
++
++    private val tv = Tv().apply { start() }
++
++    private fun cast(durationMs: Long = 0L) = runBlocking {
++        val device = SsdpDiscovery.SsdpDevice("http://127.0.0.1:${tv.listeningPort}/desc.xml", "TV", "usn", "st")
++        SsdpCastClient.cast(device, "http://x/v.mp4", "t", "c", durationMs = durationMs).getOrThrow()
++        polled()
++    }
++
++    /** 等到电视的新状态确定被轮询到。 */
++    private fun polled() {
++        val target = tv.polls() + 2
++        val deadline = System.nanoTime() + 20_000_000_000L
++        while (tv.polls() < target) {
++            check(System.nanoTime() < deadline) { "poll timed out" }
++            Thread.sleep(50)
++        }
++        Thread.sleep(100)
++    }
++
++    private fun tvBecomes(state: String, position: String, duration: String = tv.duration) {
++        tv.position = position
++        tv.duration = duration
++        tv.state = state
++        polled()
++    }
++
++    private val ended get() = SsdpCastClient.playbackState.value.isEnded
++
++    @After
++    fun tearDown() {
++        SsdpCastClient.clearPlaybackSession()
++        tv.stop()
++    }
++
++    @Test
++    fun reportsEndWhenTvStopsAtTheEnd() {
++        cast()
++        ShadowSystemClock.advanceBy(Duration.ofSeconds(8))
++        tvBecomes("PLAYING", "00:09:57")
++        assertFalse(ended)
++        tvBecomes("STOPPED", "00:00:00", "00:00:00")
++        assertTrue(ended)
++        assertTrue(SsdpCastClient.playbackState.value.isActive)
++        cast()
++        assertFalse(ended)
++    }
++
++    @Test
++    fun remoteStopInTheMiddleIsNotTheEndEvenMuchLater() {
++        cast()
++        ShadowSystemClock.advanceBy(Duration.ofSeconds(8))
++        tvBecomes("PLAYING", "00:09:40")
++        tvBecomes("STOPPED", "00:00:00")
++        ShadowSystemClock.advanceBy(Duration.ofMinutes(2))
++        polled()
++        assertFalse(ended)
++    }
++
++    @Test
++    fun usesKnownDurationWhenTvDoesNotReportOne() {
++        tv.duration = "00:00:00"
++        cast(durationMs = 600_000L)
++        ShadowSystemClock.advanceBy(Duration.ofSeconds(8))
++        tvBecomes("PLAYING", "00:09:58")
++        tvBecomes("NO_MEDIA_PRESENT", "00:00:00")
++        assertTrue(ended)
++    }
++
++    @Test
++    fun detectorHandlesTvVariants() {
++        fun detector() = DlnaEndDetector(0L, 0L)
++        // 播完停在最后一格
++        detector().run {
++            assertFalse(update("PLAYING", 599_000, 600_000, 10_000))
++            assertFalse(update("PAUSED_PLAYBACK", 600_000, 600_000, 12_000))
++            assertTrue(update("PAUSED_PLAYBACK", 600_000, 600_000, 15_000))
++        }
++        // 后台五秒才轮询一次，停止前进度归零
++        detector().run {
++            update("PLAYING", 591_000, 600_000, 10_000)
++            update("TRANSITIONING", 0, 600_000, 14_000)
++            assertTrue(update("STOPPED", 0, 0, 15_000))
++        }
++        // 刚投下一集时电视还回报上一集的状态
++        detector().run {
++            assertFalse(update("STOPPED", 600_000, 600_000, 1_000))
++            assertFalse(update("STOPPED", 600_000, 600_000, 30_000))
++        }
++        // 片长未知就不猜
++        detector().run {
++            update("PLAYING", 599_000, 0, 10_000)
++            assertFalse(update("STOPPED", 0, 0, 12_000))
++        }
++        // 用户在片中暂停
++        detector().run {
++            update("PLAYING", 300_000, 600_000, 10_000)
++            assertFalse(update("PAUSED_PLAYBACK", 300_000, 600_000, 90_000))
++        }
++    }
++
++    @Test
++    fun keepAliveRunsInForegroundAndLetsGoAfterCastEnds() {
++        val playing = CastPluginPlaybackState(isActive = true, isPlaying = true)
++        assertNull(resolveCastKeepAliveTimeoutMs(playing))
++        assertEquals(600_000L, resolveCastKeepAliveTimeoutMs(playing.copy(isPlaying = false)))
++        assertEquals(15_000L, resolveCastKeepAliveTimeoutMs(CastPluginPlaybackState()))
++
++        val app = org.robolectric.RuntimeEnvironment.getApplication()
++        assumeTrue(runCatching { app.getString(com.android.purebilibili.R.string.live_update_cast_fallback_title) }.isSuccess)
++        cast()
++        val service = Robolectric.buildService(CastKeepAliveService::class.java).create().startCommand(0, 1)
++        val shadow = shadowOf(service.get())
++        assertNotNull(shadow.lastForegroundNotification as Notification?)
++        shadowOf(android.os.Looper.getMainLooper()).idleFor(Duration.ofMinutes(12))
++        assertFalse(shadow.isStoppedBySelf)
++        SsdpCastClient.clearPlaybackSession()
++        val deadline = System.nanoTime() + 10_000_000_000L
++        while (!shadow.isStoppedBySelf && System.nanoTime() < deadline) {
++            Thread.sleep(20)
++            shadowOf(android.os.Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
++        }
++        assertTrue(shadow.isStoppedBySelf)
++        service.destroy()
++    }
++}
 diff --git a/app/src/test/java/com/android/purebilibili/feature/plugin/googlecast/CastModTest.kt b/app/src/test/java/com/android/purebilibili/feature/plugin/googlecast/CastModTest.kt
 new file mode 100644
 index 0000000..44f1f6a
@@ -1279,6 +2453,295 @@ index 0000000..44f1f6a
 +    @Test
 +    fun dumpsQueueItemJson() {
 +        println("CAST_JSON " + queueItem(subtitles, "zh").toJson())
++    }
++}
+diff --git a/app/src/test/java/com/android/purebilibili/feature/video/ui/overlay/CastAutoNextTest.kt b/app/src/test/java/com/android/purebilibili/feature/video/ui/overlay/CastAutoNextTest.kt
+new file mode 100644
+index 0000000..fd8c8b6
+--- /dev/null
++++ b/app/src/test/java/com/android/purebilibili/feature/video/ui/overlay/CastAutoNextTest.kt
+@@ -0,0 +1,283 @@
++package com.android.purebilibili.feature.video.ui.overlay
++
++import android.content.Context
++import android.os.Looper
++import androidx.activity.ComponentActivity
++import androidx.activity.compose.setContent
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.produceState
++import androidx.compose.runtime.remember
++import androidx.compose.runtime.rememberCoroutineScope
++import androidx.compose.runtime.setValue
++import androidx.lifecycle.compose.collectAsStateWithLifecycle
++import androidx.media3.common.Player
++import com.android.purebilibili.core.subtitle.SubtitleCue
++import com.android.purebilibili.core.subtitle.SubtitleDisplayMode
++import com.android.purebilibili.core.subtitle.SubtitleTrackMeta
++import com.android.purebilibili.core.subtitle.SubtitleTrackOption
++import com.android.purebilibili.feature.cast.LocalProxyServer
++import com.android.purebilibili.plugin.sdk.CastPluginApi
++import com.android.purebilibili.plugin.sdk.CastPluginMediaRequest
++import com.android.purebilibili.plugin.sdk.CastPluginPlaybackState
++import com.android.purebilibili.plugin.sdk.CastPluginRoute
++import com.android.purebilibili.plugin.sdk.PluginCapabilityManifest
++import java.lang.reflect.Proxy
++import java.time.Duration
++import kotlinx.coroutines.CoroutineScope
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.cancel
++import kotlinx.coroutines.flow.MutableStateFlow
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.Robolectric
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.Shadows.shadowOf
++import org.robolectric.android.controller.ActivityController
++
++/** 三个分 P 的影片：真正的投屏宿主 + 真正的队列，只有电视和 B 站接口是假的。 */
++@RunWith(RobolectricTestRunner::class)
++class CastAutoNextTest {
++
++    private class FakeTv : CastPluginApi {
++        override val id = "fake"
++        override val name = "Fake"
++        override val version = "1"
++        override val capabilityManifest: PluginCapabilityManifest get() = error("unused")
++        override val routes = MutableStateFlow(emptyList<CastPluginRoute>())
++        override val playbackState = MutableStateFlow(CastPluginPlaybackState())
++        val casts = mutableListOf<CastPluginMediaRequest>()
++        val selections = mutableListOf<String?>()
++        override fun startRouteDiscovery(context: Context) = Unit
++        override fun stopRouteDiscovery() = Unit
++        override suspend fun cast(context: Context, route: CastPluginRoute, media: CastPluginMediaRequest): Result<Unit> {
++            // 与 Google Cast 一样，先改状态再返回。
++            playbackState.value = CastPluginPlaybackState(isActive = true, isPlaying = true, sessionId = "s${casts.size}")
++            kotlinx.coroutines.yield()
++            casts += media
++            return Result.success(Unit)
++        }
++        override suspend fun selectSubtitle(subtitleId: String?): Result<Unit> {
++            selections += subtitleId
++            return Result.success(Unit)
++        }
++        /** Google Cast 播完后 isActive 会变成 false。 */
++        fun finish() {
++            playbackState.value = playbackState.value.copy(isActive = false, isPlaying = false, isEnded = true)
++        }
++    }
++
++    private val tv = FakeTv()
++    private val route = CastPluginRoute("r", "TV")
++    private val background = MutableStateFlow(false)
++    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
++    private var loads = 0
++    private var failLoads = 0
++    private val queue = CastEpisodeQueue(
++        scope, background,
++        loadEpisode = { _, current, target ->
++            loads++
++            if (failLoads > 0) { failLoads--; error("offline") }
++            CastQueueEpisode(
++                0, target.cid, 0, "P${target.cid}", "o",
++                CastMediaResolution("https://cdn.example.com/${target.cid}.mp4", "video/mp4"),
++                selectCastSubtitle(CastSubtitleChoice(resolveCastSubtitleSources(tracks(target.cid))), current.subtitleLanguage, null),
++                current.navigation,
++            )
++        },
++        pageGraceMs = 3_000, retryDelayMs = 500,
++    )
++    private val navigation = CastNavigation(pages = (1L..3L).map { PiliEpisodeNavigationEntry("BV", it, it.toInt() - 1) })
++
++    private fun tracks(cid: Long) = listOf("ai-zh", "ai-en").map { lan ->
++        SubtitleTrackMeta(id = cid * 10, idStr = lan, lan = lan, lanDoc = lan, subtitleUrl = "https://aisubtitle.hdslb.com/$cid-$lan")
++            .also { LocalProxyServer.registerSubtitleCues(it.subtitleUrl, listOf(SubtitleCue(0, 1_000, "$cid"))) }
++    }
++
++    private var playerPauses = 0
++    private val player = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(Player::class.java)) { _, method, _ ->
++        if (method.name == "pause") playerPauses++
++        when (method.returnType) {
++            java.lang.Long.TYPE -> 0L
++            java.lang.Integer.TYPE -> 0
++            java.lang.Boolean.TYPE -> false
++            java.lang.Float.TYPE -> 0f
++            else -> null
++        }
++    } as Player
++
++    private inner class Phone(startCid: Long = 1L, private val casting: Boolean = true, private val nav: CastNavigation = navigation) {
++        /** 播放页用 collectAsStateWithLifecycle 收数据，页面不可见时不会更新。 */
++        private val loaded = MutableStateFlow(startCid)
++        val cid get() = loaded.value
++        var mode by mutableStateOf(SubtitleDisplayMode.PRIMARY_ONLY)
++        val followed = mutableListOf<Long>()
++        val choice = mutableStateOf<Boolean?>(true)
++        val plugin = mutableStateOf<CastPluginApi?>(if (casting) tv else null)
++        lateinit var activity: ActivityController<ComponentActivity>
++        /** 页面能不能把下一集载入成功。 */
++        var pageLoads = true
++
++        private fun open(target: Long) {
++            if (!pageLoads) return
++            loaded.value = target
++            mode = SubtitleDisplayMode.OFF // 换集后 App 会把 CC 重设为关
++        }
++
++        fun show() = apply {
++            if (casting) {
++                tv.playbackState.value = CastPluginPlaybackState(isActive = true, isPlaying = true, sessionId = "first")
++                queue.onPageCast(
++                    org.robolectric.RuntimeEnvironment.getApplication(),
++                    CastQueueSession(tv, route, "BV", cid, navigation = nav,
++                        subtitleId = tracks(cid)[0].trackKey, subtitleLanguage = "zh"),
++                )
++            }
++            activity = Robolectric.buildActivity(ComponentActivity::class.java).setup()
++            activity.get().setContent {
++                val current by loaded.collectAsStateWithLifecycle()
++                val list = remember(current) { tracks(current) }
++                val controls = SubtitleControlUiState(
++                    trackAvailable = true, enabled = mode != SubtitleDisplayMode.OFF, displayMode = mode,
++                    trackOptions = list.map { SubtitleTrackOption(it.trackKey, it.lan, it.lanDoc, it === list[0], true) },
++                )
++                val state = produceState(CastPluginPlaybackState(), plugin.value) {
++                    plugin.value?.playbackState?.collect { value = it }
++                }
++                PlayerCastPlaybackHost(
++                    player = player, scope = rememberCoroutineScope(),
++                    currentAid = 0, cid = current, currentQuality = 80,
++                    currentVideoUrl = "https://cdn.example.com/$current.mp4", currentAudioUrl = "", currentEpId = 0,
++                    videoTitle = "t", videoOwnerName = "o",
++                    pluginPlaybackState = state, isRemotePlaybackActive = state.value.isActive,
++                    nativePickerTheme = false,
++                    showCastDialogState = remember { mutableStateOf(false) },
++                    activeCastPluginState = plugin,
++                    activeCastRouteState = remember { mutableStateOf<CastPluginRoute?>(if (casting) route else null) },
++                    lastCastMediaSignatureState = remember {
++                        mutableStateOf(if (casting) buildCastMediaSourceSignature(0, current, 80, "https://cdn.example.com/$current.mp4") else null)
++                    },
++                    lastCastMediaUrlState = remember { mutableStateOf<String?>("old") },
++                    subtitleControls = controls, subtitleChoice = resolveCastSubtitleChoice(controls, list),
++                    castCcEnabledState = choice, onSubtitleDisplayModeChange = { mode = it },
++                    bvid = "BV", navigation = nav, queue = queue,
++                    onCastPlaybackEnded = { nav.next("BV", cid)?.let { open(it.cid) } },
++                    onFollowCastEpisode = { _, target -> followed += target; open(target) },
++                )
++            }
++            settle(1_200)
++            tv.selections.clear() // 起始状态是「已在投屏」，第一次对齐字幕不算换集造成的
++        }
++
++        fun lock() { activity.pause().stop(); background.value = true; settle(200) }
++        fun unlock() { background.value = false; activity.restart().start().resume(); settle(800) }
++    }
++
++    private fun settle(millis: Long = 1_000) {
++        val end = System.currentTimeMillis() + millis
++        while (System.currentTimeMillis() < end) {
++            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(20))
++            Thread.sleep(20)
++        }
++    }
++
++    private fun waitForCasts(count: Int) {
++        repeat(200) {
++            if (tv.casts.size >= count) { settle(); assertEquals(count, tv.casts.size); return }
++            settle(50)
++        }
++        throw AssertionError("casts=${tv.casts.size}, wanted $count")
++    }
++
++    private val urls get() = tv.casts.map { it.url.substringAfterLast("%2F").substringBefore(".mp4") }
++
++    @After
++    fun tearDown() { scope.cancel(); LocalProxyServer.stopAndClear() }
++
++    @Test
++    fun lockedPhoneStillPlaysEveryPartWithSubtitlesThenPageCatchesUp() {
++        val phone = Phone().show()
++        phone.lock()
++        tv.finish(); waitForCasts(1)
++        tv.finish(); waitForCasts(2)
++        assertEquals(listOf("2", "3"), urls)
++        assertEquals(listOf(2L, 3L).map { tracks(it)[0].trackKey }, tv.casts.map { it.activeSubtitleId })
++        assertEquals(1L, phone.cid)
++        // 回到手机：页面跟到第 3P，不重投，字幕不动
++        phone.unlock(); settle(2_000)
++        assertEquals(listOf(3L), phone.followed)
++        assertEquals(3L, phone.cid)
++        assertEquals(2, tv.casts.size)
++        assertEquals(SubtitleDisplayMode.PRIMARY_ONLY, phone.mode)
++        assertEquals(emptyList<String?>(), tv.selections)
++        // 最后一集播完就停
++        tv.finish(); settle(4_000)
++        assertEquals(2, tv.casts.size)
++    }
++
++    @Test
++    fun visiblePageAdvancesOnceAndQueueStaysOut() {
++        val phone = Phone().show()
++        tv.finish(); waitForCasts(1)
++        tv.finish(); waitForCasts(2)
++        settle(4_000)
++        assertEquals(listOf("2", "3"), urls)
++        assertEquals(0, loads)
++        assertEquals(3L, queue.session.value?.cid)
++        assertEquals(3L, phone.cid)
++        // 字幕在载入时就要带上，不能先没字幕再补
++        assertEquals(listOf(2L, 3L).map { tracks(it)[0].trackKey }, tv.casts.map { it.activeSubtitleId })
++        assertEquals(emptyList<String?>(), tv.selections)
++    }
++
++    @Test
++    fun lockingRightAfterTheEndDoesNotCastTwice() {
++        val phone = Phone().show()
++        tv.finish()
++        phone.lock()
++        waitForCasts(1)
++        phone.unlock(); settle(2_000)
++        assertEquals(listOf("2"), urls)
++        assertEquals(2L, phone.cid)
++    }
++
++    @Test
++    fun queueTakesOverWhenThePageIsStuckOrGone() {
++        val phone = Phone().show()
++        phone.pageLoads = false
++        tv.finish(); waitForCasts(1)
++        phone.activity.pause().stop().destroy()
++        tv.finish(); waitForCasts(2)
++        assertEquals(listOf("2", "3"), urls)
++        // 重新打开电视正在播的那一集：接回遥控，不重投
++        val reopened = Phone(startCid = 3L, casting = false).show()
++        settle(2_000)
++        assertEquals(tv, reopened.plugin.value)
++        assertEquals(2, tv.casts.size)
++        // 打开别的影片则不受影响
++        assertNull(Phone(startCid = 1L, casting = false).show().plugin.value)
++    }
++
++    @Test
++    fun retriesAfterNetworkFailureAndHonoursStopSettings() {
++        Phone().show().lock()
++        failLoads = 2
++        tv.finish(); waitForCasts(1)
++        assertEquals(3, loads)
++        // 用户停止投屏后不得再自动播放
++        tv.playbackState.value = CastPluginPlaybackState()
++        settle()
++        assertNull(queue.session.value)
++    }
++
++    @Test
++    fun stopAfterCurrentStopsWhileLocked() {
++        Phone(nav = navigation.copy(enabled = false)).show().lock()
++        tv.finish(); settle(3_000)
++        assertEquals(0, tv.casts.size)
 +    }
 +}
 diff --git a/app/src/test/java/com/android/purebilibili/feature/video/ui/overlay/CastSubtitleSyncTest.kt b/app/src/test/java/com/android/purebilibili/feature/video/ui/overlay/CastSubtitleSyncTest.kt
@@ -1502,10 +2965,10 @@ index 0000000..7fe43dd
 +    }
 +}
 diff --git a/plugin-sdk/src/main/java/com/android/purebilibili/plugin/sdk/CastPluginApi.kt b/plugin-sdk/src/main/java/com/android/purebilibili/plugin/sdk/CastPluginApi.kt
-index 544dded..a6e8e88 100644
+index 544dded..80c0dfa 100644
 --- a/plugin-sdk/src/main/java/com/android/purebilibili/plugin/sdk/CastPluginApi.kt
 +++ b/plugin-sdk/src/main/java/com/android/purebilibili/plugin/sdk/CastPluginApi.kt
-@@ -17,7 +17,17 @@ data class CastPluginMediaRequest(
+@@ -17,7 +17,19 @@ data class CastPluginMediaRequest(
      val creator: String = "",
      val contentType: String = "video/mp4",
      val startPositionMs: Long = 0L,
@@ -1514,6 +2977,8 @@ index 544dded..a6e8e88 100644
 +    val subtitles: List<CastSubtitleTrack> = emptyList(),
 +    /** 载入后立即显示的字幕；null 表示先不显示。 */
 +    val activeSubtitleId: String? = null,
++    /** 已知的片长，供不回报片长的设备判断是否播完；0 表示未知。 */
++    val durationMs: Long = 0L,
 +)
 +
 +data class CastSubtitleTrack(
@@ -1524,7 +2989,7 @@ index 544dded..a6e8e88 100644
  )
  
  data class CastPluginPlaybackState(
-@@ -31,6 +41,7 @@ data class CastPluginPlaybackState(
+@@ -31,6 +43,7 @@ data class CastPluginPlaybackState(
      val bufferedPositionMs: Long = 0L,
      val canSeek: Boolean = true,
      val sessionId: String? = null,
@@ -1532,7 +2997,7 @@ index 544dded..a6e8e88 100644
  )
  
  private val defaultPlaybackState: StateFlow<CastPluginPlaybackState> =
-@@ -74,6 +85,9 @@ interface CastPluginApi : Plugin {
+@@ -74,6 +87,9 @@ interface CastPluginApi : Plugin {
          Result.failure(UnsupportedOperationException("暂停控制不支持"))
      suspend fun seek(positionMs: Long): Result<Unit> =
          Result.failure(UnsupportedOperationException("进度控制不支持"))

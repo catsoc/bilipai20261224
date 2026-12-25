@@ -145,7 +145,7 @@ jobs:
           for i in 1 2 3; do
             ./gradlew :app:testDebugUnitTest --no-daemon \
               --info --tests '*SsdpCastClientTest' --tests '*CastModTest' --tests '*Media3CastPlaybackPolicyTest' \
-              --tests '*CastSubtitleSyncTest' --tests '*VideoPlayerOverlayCastPolicyTest' --tests '*LocalProxyServerPolicyTest' 2>&1 | tee build.log && exit 0
+              --tests '*CastSubtitleSyncTest' --tests '*CastAutoNextTest' --tests '*DlnaAutoNextTest' --tests '*VideoPlayerOverlayCastPolicyTest' --tests '*LocalProxyServerPolicyTest' 2>&1 | tee build.log && exit 0
             grep -qE "Could not (resolve|find|GET|HEAD|download)" build.log || exit 1
             sleep 30
           done
