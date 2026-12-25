@@ -50,6 +50,13 @@ jobs:
             fi
           fi
 
+      # 編譯器用多執行緒產生字節碼時偶爾會撞車當掉（ArrayIndexOutOfBoundsException），改成單執行緒。
+      - name: Use single-threaded Kotlin backend
+        working-directory: bilipai-src
+        run: |
+          sed -i 's/-Xbackend-threads=4/-Xbackend-threads=1/' app/build.gradle.kts
+          grep -q 'Xbackend-threads=1' app/build.gradle.kts
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -118,6 +125,13 @@ jobs:
               exit 1
             fi
           fi
+
+      # 編譯器用多執行緒產生字節碼時偶爾會撞車當掉（ArrayIndexOutOfBoundsException），改成單執行緒。
+      - name: Use single-threaded Kotlin backend
+        working-directory: bilipai-src
+        run: |
+          sed -i 's/-Xbackend-threads=4/-Xbackend-threads=1/' app/build.gradle.kts
+          grep -q 'Xbackend-threads=1' app/build.gradle.kts
 
       - name: Set up JDK 21
         uses: actions/setup-java@v4
