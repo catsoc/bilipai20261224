@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [tests, apk]
+        task: [tests, apk, baseline]
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -40,7 +40,9 @@ jobs:
           ref: ${{ env.BASE_REF }}
           path: bilipai-src
 
+      # baseline 不套補丁：確認失敗的測試是否官方原本就失敗。
       - name: Apply patch
+        if: matrix.task != 'baseline'
         working-directory: bilipai-src
         run: git apply --index "../$PATCH"
 
@@ -91,6 +93,16 @@ jobs:
             sleep 30
           done
           exit 1
+
+      - name: Run the same failing tests on unpatched upstream
+        if: matrix.task == 'baseline'
+        working-directory: bilipai-src
+        run: |
+          chmod +x gradlew
+          ./gradlew :app:testDebugUnitTest --no-daemon --no-build-cache \
+            --tests '*VideoPlayerOverlayDexContractTest' \
+            --tests '*GoogleCastPlaybackControllerTest' 2>&1 | tee build.log || true
+          grep -E "tests completed|FAILED|BUILD SUCCESSFUL" build.log || true
 
       - name: Upload test report
         if: always() && matrix.task == 'tests'
