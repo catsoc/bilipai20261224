@@ -44,6 +44,12 @@ jobs:
         working-directory: bilipai-src
         run: git apply --index "../$PATCH"
 
+      # 診斷層只進測試用 APK，不屬於 PR：投屏後在手機上顯示字幕每一段的實際狀況。
+      - name: Apply diagnostics (APK only)
+        if: matrix.task == 'apk'
+        working-directory: bilipai-src
+        run: git apply --index ../upstream-pr/diagnostics.patch
+
       # 多執行緒產生字節碼時偶爾會當掉（ArrayIndexOutOfBoundsException），只在這裡的建置改成單執行緒，不屬於 PR。
       - name: Use single-threaded Kotlin backend
         working-directory: bilipai-src
@@ -111,6 +117,6 @@ jobs:
         if: matrix.task == 'apk'
         uses: actions/upload-artifact@v4
         with:
-          name: BiliPai-main-cast-subtitles-smooth-apk
+          name: BiliPai-main-cast-subtitles-diagnostic-apk
           path: bilipai-src/app/build/outputs/apk/**/*.apk
           if-no-files-found: error

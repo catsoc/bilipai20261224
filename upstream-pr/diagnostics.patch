@@ -1,0 +1,189 @@
+diff --git a/app/src/main/java/com/android/purebilibili/feature/cast/CastSubtitleDiagnostics.kt b/app/src/main/java/com/android/purebilibili/feature/cast/CastSubtitleDiagnostics.kt
+new file mode 100644
+index 00000000..b7f8c45f
+--- /dev/null
++++ b/app/src/main/java/com/android/purebilibili/feature/cast/CastSubtitleDiagnostics.kt
+@@ -0,0 +1,21 @@
++package com.android.purebilibili.feature.cast
++
++import java.text.SimpleDateFormat
++import java.util.Date
++import java.util.Locale
++import java.util.concurrent.CopyOnWriteArrayList
++
++/** 只在测试版里使用：记录投屏字幕每一段的实际情况，方便在真机上定位问题。 */
++object CastSubtitleDiagnostics {
++    private val events = CopyOnWriteArrayList<String>()
++    private val clock = SimpleDateFormat("HH:mm:ss", Locale.US)
++
++    fun log(event: String) {
++        events += "${clock.format(Date())} $event"
++        while (events.size > 40) events.removeAt(0)
++    }
++
++    fun clear() = events.clear()
++
++    fun dump(): String = events.joinToString("\n")
++}
+diff --git a/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt b/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
+index 61e49a18..871af39a 100644
+--- a/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
++++ b/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
+@@ -45,6 +45,19 @@ class LocalProxyServer(port: Int = 8901) : NanoHTTPD(port) {
+ 
+     override fun serve(session: IHTTPSession): NanoHTTPD.Response {
+         val uri = session.uri ?: "/"
++        if (uri.startsWith("/subtitle/") || uri.startsWith("/dash/") || uri == "/proxy") {
++            val kind = when {
++                uri.startsWith("/subtitle/") -> "字幕"
++                uri.startsWith("/dash/") -> "清单"
++                else -> "影片"
++            }
++            if (kind != "影片" || session.method != Method.GET || session.headers["range"]?.startsWith("bytes=0-") == true) {
++                CastSubtitleDiagnostics.log(
++                    "电视请求$kind ${session.method} 来自 ${session.headers["http-client-ip"] ?: session.headers["remote-addr"]}" +
++                        " Origin=${session.headers["origin"] ?: "无"} UA=${session.headers["user-agent"]?.take(60)}"
++                )
++            }
++        }
+ 
+         if (session.method == Method.OPTIONS) {
+             val corsHeaders = corsHeaders()
+diff --git a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt
+index 82fcea7f..c79bdbc1 100644
+--- a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt
++++ b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt
+@@ -320,8 +320,12 @@ internal object Media3CastPlaybackController {
+         if (info.contentUrl != pending.mediaUrl && info.contentId != pending.mediaUrl) return false
+         if (!client.isPlaying && !client.isPaused) return false
+         pendingSubtitle = null
++        com.android.purebilibili.feature.cast.CastSubtitleDiagnostics.log("发送切换字幕命令 ${pending.trackIds.toList()}")
+         client.setActiveMediaTracks(pending.trackIds).setResultCallback { result ->
+             Logger.i(TAG, "Set subtitle tracks ${pending.trackIds.toList()}: ${result.status}")
++            com.android.purebilibili.feature.cast.CastSubtitleDiagnostics.log(
++                "切换字幕命令结果 ${if (result.status.isSuccess) "成功" else "失败"} code=${result.status.statusCode} ${result.status.statusMessage.orEmpty()}"
++            )
+             val success = result.status.isSuccess
+             // 期间若有新的切换或换集，以新的为准。
+             if (!success && pendingSubtitle == null && pending.retriesLeft > 0 && loadedMediaUrl == pending.mediaUrl) {
+@@ -350,6 +354,22 @@ internal object Media3CastPlaybackController {
+         }
+     }
+ 
++    /** 只在测试版里使用：读出接收端回报的媒体与字幕状态。 */
++    fun receiverReport(): String {
++        val client = controlledSession?.session?.remoteMediaClient ?: return "没有 Google Cast 会话"
++        val status = client.mediaStatus ?: return "接收端还没回报状态"
++        val info = client.mediaInfo
++        val tracks = info?.mediaTracks.orEmpty().joinToString { track ->
++            "#${track.id} type=${track.type} ${track.contentType} ${track.language} ${track.contentId.substringBefore('?').takeLast(40)}"
++        }
++        return buildString {
++            append("接收端状态 playerState=${status.playerState} idleReason=${status.idleReason}\n")
++            append("媒体 ${info?.contentType} ${info?.contentId?.substringBefore('?')?.takeLast(50)}\n")
++            append("接收端看到的轨道（${info?.mediaTracks?.size ?: 0}）：$tracks\n")
++            append("接收端启用的轨道：${status.activeTrackIds?.toList()}")
++        }
++    }
++
+     private fun ensureRemotePlayer(appContext: Context): RemoteCastPlayer {
+         remotePlayer?.let { return it }
+         return RemoteCastPlayer.Builder(appContext)
+diff --git a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
+index 9d0d410d..5a85d6f4 100644
+--- a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
++++ b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
+@@ -136,6 +136,7 @@ import com.android.purebilibili.core.ui.components.AppSurface
+ import com.android.purebilibili.core.ui.components.AppThemeAdaptiveTabRow
+ import com.android.purebilibili.core.ui.components.AppTextButton
+ import androidx.compose.foundation.rememberScrollState
++import androidx.compose.foundation.verticalScroll
+ import com.android.purebilibili.core.ui.components.appVerticalScroll as verticalScroll
+ import com.android.purebilibili.core.ui.AppModalBottomSheet
+ import com.android.purebilibili.core.ui.AppModalPresentation
+@@ -4665,6 +4666,39 @@ internal fun PlayerCastPlaybackHost(
+     val latestSubtitleChoice = rememberUpdatedState(subtitleChoice)
+     val latestLoadSubtitleCues = rememberUpdatedState(loadSubtitleCues)
+     var lastCastSubtitleId by remember { mutableStateOf<String?>(null) }
++    var castDiagnosticReport by remember { mutableStateOf<String?>(null) }
++    var castDiagnosticSerial by remember { mutableIntStateOf(0) }
++    LaunchedEffect(castDiagnosticSerial) {
++        if (castDiagnosticSerial == 0) return@LaunchedEffect
++        delay(8_000L)
++        castDiagnosticReport = com.android.purebilibili.feature.plugin.googlecast.Media3CastPlaybackController.receiverReport() +
++            "\n\n" + com.android.purebilibili.feature.cast.CastSubtitleDiagnostics.dump()
++    }
++    castDiagnosticReport?.let { report ->
++        androidx.compose.material3.AlertDialog(
++            onDismissRequest = { castDiagnosticReport = null },
++            title = { androidx.compose.material3.Text("投屏字幕诊断（截图给开发者）") },
++            text = {
++                androidx.compose.foundation.text.selection.SelectionContainer {
++                    androidx.compose.material3.Text(
++                        report,
++                        modifier = Modifier.verticalScroll(rememberScrollState()),
++                        style = androidx.compose.material3.MaterialTheme.typography.bodySmall,
++                    )
++                }
++            },
++            confirmButton = {
++                androidx.compose.material3.TextButton(onClick = { castDiagnosticReport = null; castDiagnosticSerial++ }) {
++                    androidx.compose.material3.Text("8 秒后再查一次")
++                }
++            },
++            dismissButton = {
++                androidx.compose.material3.TextButton(onClick = { castDiagnosticReport = null }) {
++                    androidx.compose.material3.Text("关闭")
++                }
++            },
++        )
++    }
+ 
+     // 字幕列表可能晚于播放地址到达，稍等片刻；没有字幕的视频超时后照常投屏。
+     suspend fun awaitCastSubtitlePlan(plugin: CastPluginApi): CastSubtitlePlan {
+@@ -4672,7 +4706,17 @@ internal fun PlayerCastPlaybackHost(
+         withTimeoutOrNull(CAST_SUBTITLE_WAIT_MS) {
+             snapshotFlow { latestSubtitleControls.value.trackAvailable || latestSubtitleTracksKnown.value }.first { it }
+         }
+-        return prepareCastSubtitlePlan(context, latestSubtitleChoice.value, latestLoadSubtitleCues.value)
++        val choice = latestSubtitleChoice.value
++        return prepareCastSubtitlePlan(context, choice, latestLoadSubtitleCues.value).also { plan ->
++            com.android.purebilibili.feature.cast.CastSubtitleDiagnostics.clear()
++            com.android.purebilibili.feature.cast.CastSubtitleDiagnostics.log(
++                "手机字幕 ${choice.sources.size} 条：${choice.sources.joinToString { it.label }}；CC 选中=${choice.selectedId != null}" +
++                    "（字幕列表已到=${latestSubtitleControls.value.trackAvailable}）"
++            )
++            com.android.purebilibili.feature.cast.CastSubtitleDiagnostics.log(
++                "送给电视 ${plan.tracks.size} 条，启用=${plan.tracks.firstOrNull { it.id == plan.activeId }?.label ?: "无"}，下载失败=${plan.downloadFailed}"
++            )
++        }
+     }
+ 
+     fun buildCastRequest(
+@@ -4733,6 +4777,9 @@ internal fun PlayerCastPlaybackHost(
+                             val subtitlePlan = awaitCastSubtitlePlan(plugin)
+                             val mediaRequest = buildCastRequest(resolution, subtitlePlan, player.currentPosition)
+                             val pluginCastUrl = mediaRequest.url
++                            com.android.purebilibili.feature.cast.CastSubtitleDiagnostics.log(
++                                "媒体 ${mediaRequest.contentType} 走手机代理=${LocalProxyServer.isLocalUrl(pluginCastUrl)}"
++                            )
+                             val result = plugin.cast(context, route, mediaRequest)
+                             if (result.isSuccess) {
+                                 val state = plugin.playbackState.value
+@@ -4750,6 +4797,7 @@ internal fun PlayerCastPlaybackHost(
+                                     lastCastMediaUrl = null
+                                 }
+                             }
++                            if (result.isSuccess && plugin.supportsSubtitles) castDiagnosticSerial++
+                             val message = if (result.isSuccess) {
+                                 castSentMessage(subtitlePlan)
+                             } else {
+@@ -4843,6 +4891,8 @@ internal fun PlayerCastPlaybackHost(
+                 return@preparingCast
+             }
+             var result = plugin.selectSubtitle(plan.activeId)
++            com.android.purebilibili.feature.cast.CastSubtitleDiagnostics.log("CC 切换 -> ${plan.activeId != null}，结果=${result.isSuccess} ${result.exceptionOrNull()?.message.orEmpty()}")
++            castDiagnosticSerial++
+             if (result.isFailure) {
+                 // 这条字幕没有随媒体载入（例如投屏时字幕列表还没到）：从目前进度重新投送。
+                 val resolution = resolveCastPlayUrl(
