@@ -90,7 +90,7 @@ index 82fcea7f..c79bdbc1 100644
          remotePlayer?.let { return it }
          return RemoteCastPlayer.Builder(appContext)
 diff --git a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
-index 9d0d410d..5a85d6f4 100644
+index 9d0d410d..79df2aac 100644
 --- a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
 +++ b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
 @@ -136,6 +136,7 @@ import com.android.purebilibili.core.ui.components.AppSurface
@@ -141,14 +141,13 @@ index 9d0d410d..5a85d6f4 100644
  
      // 字幕列表可能晚于播放地址到达，稍等片刻；没有字幕的视频超时后照常投屏。
      suspend fun awaitCastSubtitlePlan(plugin: CastPluginApi): CastSubtitlePlan {
-@@ -4672,7 +4706,17 @@ internal fun PlayerCastPlaybackHost(
+@@ -4672,7 +4706,16 @@ internal fun PlayerCastPlaybackHost(
          withTimeoutOrNull(CAST_SUBTITLE_WAIT_MS) {
              snapshotFlow { latestSubtitleControls.value.trackAvailable || latestSubtitleTracksKnown.value }.first { it }
          }
 -        return prepareCastSubtitlePlan(context, latestSubtitleChoice.value, latestLoadSubtitleCues.value)
 +        val choice = latestSubtitleChoice.value
 +        return prepareCastSubtitlePlan(context, choice, latestLoadSubtitleCues.value).also { plan ->
-+            com.android.purebilibili.feature.cast.CastSubtitleDiagnostics.clear()
 +            com.android.purebilibili.feature.cast.CastSubtitleDiagnostics.log(
 +                "手机字幕 ${choice.sources.size} 条：${choice.sources.joinToString { it.label }}；CC 选中=${choice.selectedId != null}" +
 +                    "（字幕列表已到=${latestSubtitleControls.value.trackAvailable}）"
@@ -160,7 +159,14 @@ index 9d0d410d..5a85d6f4 100644
      }
  
      fun buildCastRequest(
-@@ -4733,6 +4777,9 @@ internal fun PlayerCastPlaybackHost(
+@@ -4730,9 +4773,16 @@ internal fun PlayerCastPlaybackHost(
+                                 )
+                                 return@preparingCast
+                             }
++                            com.android.purebilibili.feature.cast.CastSubtitleDiagnostics.clear()
++                            com.android.purebilibili.feature.cast.CastSubtitleDiagnostics.log(
++                                "诊断版 ${com.android.purebilibili.BuildConfig.VERSION_NAME}：投屏到「${route.name}」，方式=${plugin.name}，支持字幕=${plugin.supportsSubtitles}"
++                            )
                              val subtitlePlan = awaitCastSubtitlePlan(plugin)
                              val mediaRequest = buildCastRequest(resolution, subtitlePlan, player.currentPosition)
                              val pluginCastUrl = mediaRequest.url
@@ -170,15 +176,18 @@ index 9d0d410d..5a85d6f4 100644
                              val result = plugin.cast(context, route, mediaRequest)
                              if (result.isSuccess) {
                                  val state = plugin.playbackState.value
-@@ -4750,6 +4797,7 @@ internal fun PlayerCastPlaybackHost(
+@@ -4750,6 +4800,10 @@ internal fun PlayerCastPlaybackHost(
                                      lastCastMediaUrl = null
                                  }
                              }
-+                            if (result.isSuccess && plugin.supportsSubtitles) castDiagnosticSerial++
++                            if (!result.isSuccess) {
++                                com.android.purebilibili.feature.cast.CastSubtitleDiagnostics.log("投屏失败：${result.exceptionOrNull()?.message}")
++                            }
++                            castDiagnosticSerial++
                              val message = if (result.isSuccess) {
                                  castSentMessage(subtitlePlan)
                              } else {
-@@ -4843,6 +4891,8 @@ internal fun PlayerCastPlaybackHost(
+@@ -4843,6 +4897,8 @@ internal fun PlayerCastPlaybackHost(
                  return@preparingCast
              }
              var result = plugin.selectSubtitle(plan.activeId)
