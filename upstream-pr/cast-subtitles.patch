@@ -1,0 +1,976 @@
+diff --git a/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt b/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
+index 055b9f43..61e49a18 100644
+--- a/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
++++ b/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
+@@ -1,6 +1,7 @@
+ package com.android.purebilibili.feature.cast
+ 
+ import com.android.purebilibili.core.network.buildAppDns
++import com.android.purebilibili.core.subtitle.SubtitleCue
+ import android.content.Context
+ import android.net.ConnectivityManager
+ import com.android.purebilibili.core.util.Logger
+@@ -69,6 +70,21 @@ class LocalProxyServer(port: Int = 8901) : NanoHTTPD(port) {
+             return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Manifest not found")
+         }
+ 
++        if (uri.startsWith("/subtitle/") && uri.endsWith(".vtt")) {
++            val vtt = subtitleStore[uri.removePrefix("/subtitle/").removeSuffix(".vtt")]
++                ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "Subtitle not found")
++            val bytes = vtt.toByteArray(Charsets.UTF_8)
++            val resp = if (session.method == Method.HEAD) {
++                newFixedLengthResponse(Response.Status.OK, VTT_CONTENT_TYPE, "").apply {
++                    addHeader("Content-Length", bytes.size.toString())
++                }
++            } else {
++                newFixedLengthResponse(Response.Status.OK, VTT_CONTENT_TYPE, bytes.inputStream(), bytes.size.toLong())
++            }
++            corsHeaders().forEach { (key, value) -> resp.addHeader(key, value) }
++            return resp
++        }
++
+         if (uri == "/proxy") {
+             return serveProxy(session)
+         }
+@@ -166,7 +182,10 @@ class LocalProxyServer(port: Int = 8901) : NanoHTTPD(port) {
+         const val PORT = 8901
+         const val DASH_CONTENT_TYPE = "application/dash+xml"
+ 
++        const val VTT_CONTENT_TYPE = "text/vtt; charset=utf-8"
++
+         private const val MAX_CACHED_MANIFESTS = 8
++        private const val MAX_CACHED_SUBTITLES = 16
+         private const val MAX_AUTHORIZED_TARGETS = 32
+         @Volatile private var sharedServer: LocalProxyServer? = null
+         @Volatile private var activePort: Int = PORT
+@@ -178,6 +197,12 @@ class LocalProxyServer(port: Int = 8901) : NanoHTTPD(port) {
+                     size > MAX_CACHED_MANIFESTS
+             }
+         )
++        private val subtitleStore = java.util.Collections.synchronizedMap(
++            object : LinkedHashMap<String, String>(16, 0.75f, true) {
++                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean =
++                    size > MAX_CACHED_SUBTITLES
++            }
++        )
+         private val authorizedTargets = java.util.Collections.synchronizedMap(
+             object : LinkedHashMap<String, Boolean>(16, 0.75f, true) {
+                 override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Boolean>?): Boolean =
+@@ -220,6 +245,7 @@ class LocalProxyServer(port: Int = 8901) : NanoHTTPD(port) {
+                 activePort = PORT
+                 sessionToken = ""
+                 manifestStore.clear()
++                subtitleStore.clear()
+                 authorizedTargets.clear()
+             }
+         }
+@@ -269,6 +295,44 @@ class LocalProxyServer(port: Int = 8901) : NanoHTTPD(port) {
+             return "http://$ipAddress:$activePort${dashManifestPath(key)}"
+         }
+ 
++        /** 把字幕转成 WebVTT 交给接收端下载，返回下载地址；同样的字幕得到同一个地址。 */
++        fun registerSubtitle(context: Context, cues: List<SubtitleCue>): String {
++            ensureStarted()
++            val vtt = buildWebVtt(cues)
++            val digest = MessageDigest.getInstance("SHA-256").digest(vtt.toByteArray(Charsets.UTF_8))
++            val key = digest.joinToString("") { "%02x".format(it) }.take(16)
++            subtitleStore[key] = vtt
++            return "http://${resolveLocalIpv4Address(context)}:$activePort/subtitle/$key.vtt"
++        }
++
++        internal fun buildWebVtt(cues: List<SubtitleCue>): String = buildString {
++            append("WEBVTT\n\n")
++            cues.forEach { cue ->
++                val text = cue.content.replace("\r", "\n").replace(Regex("\n{2,}"), "\n").trim()
++                if (text.isEmpty() || cue.endMs <= cue.startMs) return@forEach
++                append(formatVttTime(cue.startMs)).append(" --> ").append(formatVttTime(cue.endMs)).append('\n')
++                append(text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
++                append("\n\n")
++            }
++        }
++
++        private fun formatVttTime(ms: Long): String {
++            val safe = ms.coerceAtLeast(0L)
++            return String.format(
++                java.util.Locale.US, "%02d:%02d:%02d.%03d",
++                safe / 3_600_000L, safe / 60_000L % 60L, safe / 1_000L % 60L, safe % 1_000L,
++            )
++        }
++
++        /** 带字幕轨时接收端要求媒体流也带 CORS 头，B 站 CDN 直链要改走本地代理。 */
++        fun ensureProxied(context: Context, url: String): String =
++            if (isLocalUrl(url)) url else getProxyUrl(context, url)
++
++        internal fun isLocalUrl(url: String): Boolean {
++            val parsed = url.toHttpUrlOrNull() ?: return false
++            return parsed.port == activePort && (parsed.encodedPath == "/proxy" || parsed.encodedPath.startsWith("/dash/"))
++        }
++
+         /**
+          * 生成代理 URL供 DLNA 设备使用
+          * @param context 用于获取 Wi-Fi IP 地址
+diff --git a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/GoogleCastPlugin.kt b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/GoogleCastPlugin.kt
+index b830b70c..4d04c4a1 100644
+--- a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/GoogleCastPlugin.kt
++++ b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/GoogleCastPlugin.kt
+@@ -86,6 +86,11 @@ class GoogleCastPlugin : BuiltinPlugin, CastPluginApi {
+ 
+     override suspend fun seek(positionMs: Long): Result<Unit> = Media3CastPlaybackController.seek(positionMs)
+ 
++    override val supportsSubtitles: Boolean get() = true
++
++    override suspend fun selectSubtitle(subtitleId: String?): Result<Unit> =
++        Media3CastPlaybackController.selectSubtitle(subtitleId)
++
+     override suspend fun controlSession(
+         sessionId: String,
+         action: com.android.purebilibili.plugin.sdk.CastSessionAction,
+diff --git a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt
+index 3a4fc6da..82fcea7f 100644
+--- a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt
++++ b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt
+@@ -7,18 +7,22 @@ import android.net.Uri
+ import androidx.media3.cast.CastPlayer
+ import androidx.media3.cast.RemoteCastPlayer
+ import androidx.media3.cast.SessionAvailabilityListener
++import androidx.media3.common.C
+ import androidx.media3.common.DeviceInfo
+ import androidx.media3.common.MediaItem
+ import androidx.media3.common.MediaMetadata
++import androidx.media3.common.MimeTypes
+ import androidx.media3.common.Player
+ import androidx.mediarouter.media.MediaRouter
+ import com.android.purebilibili.core.util.Logger
+ import com.android.purebilibili.plugin.sdk.CastPluginMediaRequest
+ import com.android.purebilibili.plugin.sdk.CastPluginPlaybackState
+ import com.android.purebilibili.plugin.sdk.CastSessionAction
++import com.android.purebilibili.plugin.sdk.CastSubtitleTrack
+ import com.google.android.gms.cast.framework.CastSession
+ import com.google.android.gms.cast.framework.SessionManager
+ import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CompletableDeferred
+ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.coroutines.Dispatchers
+ import kotlinx.coroutines.Job
+@@ -32,12 +36,14 @@ import kotlinx.coroutines.isActive
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
+ import kotlinx.coroutines.withTimeout
++import kotlinx.coroutines.withTimeoutOrNull
+ import java.util.UUID
+ import com.android.purebilibili.R
+ import com.android.purebilibili.core.util.localizedString
+ 
+ internal const val MEDIA3_CAST_SESSION_TIMEOUT_MS = 10_000L
+ internal const val MEDIA3_CAST_SESSION_POLL_INTERVAL_MS = 100L
++private const val SUBTITLE_COMMAND_TIMEOUT_MS = 5_000L
+ private const val MEDIA3_CAST_FALLBACK_TITLE = "BiliPai Video"
+ private const val MEDIA3_CAST_DEFAULT_MIME_TYPE = "video/mp4"
+ 
+@@ -54,13 +60,29 @@ internal fun buildMedia3CastMediaItem(request: CastPluginMediaRequest): MediaIte
+             }
+         }
+         .build()
++    val subtitleConfigs = request.subtitles.map { subtitle ->
++        MediaItem.SubtitleConfiguration.Builder(Uri.parse(subtitle.url))
++            .setMimeType(MimeTypes.TEXT_VTT)
++            .setLanguage(subtitle.language.ifBlank { null })
++            .setLabel(subtitle.label)
++            .setSelectionFlags(if (subtitle.id == request.activeSubtitleId) C.SELECTION_FLAG_DEFAULT else 0)
++            .build()
++    }
+     return MediaItem.Builder()
+         .setUri(Uri.parse(request.url))
+         .setMimeType(safeMime)
+         .setMediaMetadata(metadata)
++        .setSubtitleConfigurations(subtitleConfigs)
+         .build()
+ }
+ 
++/** null 表示 [subtitleId] 不在已载入的字幕里，需要重新投送；空数组表示关闭字幕。 */
++internal fun resolveCastSubtitleTrackIds(loaded: List<CastSubtitleTrack>, subtitleId: String?): LongArray? {
++    if (subtitleId == null) return longArrayOf()
++    val index = loaded.indexOfFirst { it.id == subtitleId }
++    return if (index >= 0) longArrayOf(castSubtitleTrackId(index)) else null
++}
++
+ /** 保持既有 Cast 会话等待语义：10s 超时、100ms 轮询间隔。 */
+ internal fun shouldContinueWaitingForMedia3CastSession(
+     remotePlaybackActive: Boolean,
+@@ -93,6 +115,10 @@ internal object Media3CastPlaybackController {
+     private var positionSyncJob: Job? = null
+     private var activeTitle: String = ""
+     private var activeDeviceLabel: String = ""
++    private data class PendingSubtitle(val mediaUrl: String, val trackIds: LongArray, val retriesLeft: Int)
++    private var pendingSubtitle: PendingSubtitle? = null
++    private var loadedMediaUrl: String? = null
++    private var loadedSubtitles: List<CastSubtitleTrack> = emptyList()
+     private data class ControlledSession(val id: String, val manager: SessionManager, val session: CastSession)
+     private var controlledSession: ControlledSession? = null
+ 
+@@ -174,6 +200,11 @@ internal object Media3CastPlaybackController {
+             activeTitle = media.title.trim().ifEmpty { MEDIA3_CAST_FALLBACK_TITLE }
+             activeDeviceLabel = deviceLabel
+             val item = buildMedia3CastMediaItem(media)
++            loadedMediaUrl = media.url
++            loadedSubtitles = media.subtitles
++            pendingSubtitle = resolveCastSubtitleTrackIds(media.subtitles, media.activeSubtitleId)
++                ?.takeIf { media.subtitles.isNotEmpty() }
++                ?.let { PendingSubtitle(media.url, it, retriesLeft = 3) }
+             player.setMediaItem(item, media.startPositionMs.coerceAtLeast(0L))
+             player.playWhenReady = media.autoplay
+             player.prepare()
+@@ -249,6 +280,7 @@ internal object Media3CastPlaybackController {
+         activeTitle = ""
+         activeDeviceLabel = ""
+         controlledSession = null
++        clearSubtitleState()
+         _playbackState.value = CastPluginPlaybackState()
+     }
+ 
+@@ -267,12 +299,61 @@ internal object Media3CastPlaybackController {
+         activeTitle = ""
+         activeDeviceLabel = ""
+         controlledSession = null
++        clearSubtitleState()
+         _playbackState.value = CastPluginPlaybackState()
+     }
+ 
++    private fun clearSubtitleState() {
++        pendingSubtitle = null
++        loadedMediaUrl = null
++        loadedSubtitles = emptyList()
++    }
++
++    /**
++     * 只靠队列项的 activeTrackIds 时接收端不一定显示字幕，所以媒体载入后再发一次切换命令。
++     * 返回 false 表示媒体还没载入，命令留到下次状态回报再发。
++     */
++    private fun sendPendingSubtitle(onResult: (Boolean) -> Unit = {}): Boolean {
++        val pending = pendingSubtitle ?: return false
++        val client = controlledSession?.session?.remoteMediaClient ?: return false
++        val info = client.mediaInfo ?: return false
++        if (info.contentUrl != pending.mediaUrl && info.contentId != pending.mediaUrl) return false
++        if (!client.isPlaying && !client.isPaused) return false
++        pendingSubtitle = null
++        client.setActiveMediaTracks(pending.trackIds).setResultCallback { result ->
++            Logger.i(TAG, "Set subtitle tracks ${pending.trackIds.toList()}: ${result.status}")
++            val success = result.status.isSuccess
++            // 期间若有新的切换或换集，以新的为准。
++            if (!success && pendingSubtitle == null && pending.retriesLeft > 0 && loadedMediaUrl == pending.mediaUrl) {
++                pendingSubtitle = pending.copy(retriesLeft = pending.retriesLeft - 1)
++            }
++            onResult(success)
++        }
++        return true
++    }
++
++    suspend fun selectSubtitle(subtitleId: String?): Result<Unit> = withContext(Dispatchers.Main.immediate) {
++        requireConnectedRemotePlayer()
++            ?: return@withContext Result.failure(IllegalStateException(localizedString(R.string.w15_cast_not_connected, "当前未连接 Google Cast 会话")))
++        val mediaUrl = loadedMediaUrl
++            ?: return@withContext Result.failure(IllegalStateException("No media loaded"))
++        val trackIds = resolveCastSubtitleTrackIds(loadedSubtitles, subtitleId)
++            ?: return@withContext Result.failure(NoSuchElementException("Subtitle was not loaded with the media"))
++        pendingSubtitle = PendingSubtitle(mediaUrl, trackIds, retriesLeft = 0)
++        val applied = CompletableDeferred<Boolean>()
++        // 媒体还在载入：命令会在载入完成后发出。
++        if (!sendPendingSubtitle { applied.complete(it) }) return@withContext Result.success(Unit)
++        if (withTimeoutOrNull(SUBTITLE_COMMAND_TIMEOUT_MS) { applied.await() } == true) {
++            Result.success(Unit)
++        } else {
++            Result.failure(IllegalStateException("Receiver rejected the subtitle change"))
++        }
++    }
++
+     private fun ensureRemotePlayer(appContext: Context): RemoteCastPlayer {
+         remotePlayer?.let { return it }
+         return RemoteCastPlayer.Builder(appContext)
++            .setMediaItemConverter(SubtitleMediaItemConverter())
+             .build()
+             .also { player ->
+                 player.addListener(playerListener)
+@@ -299,6 +380,7 @@ internal object Media3CastPlaybackController {
+             handleSessionDisconnected()
+             return
+         }
++        sendPendingSubtitle()
+         val isRemoteActive = resolveMedia3CastPlaybackActive(
+             isCastSessionAvailable = true,
+             hasCurrentMediaItem = player.currentMediaItem != null,
+diff --git a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/SubtitleMediaItemConverter.kt b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/SubtitleMediaItemConverter.kt
+new file mode 100644
+index 00000000..cf36ada8
+--- /dev/null
++++ b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/SubtitleMediaItemConverter.kt
+@@ -0,0 +1,60 @@
++package com.android.purebilibili.feature.plugin.googlecast
++
++import androidx.annotation.OptIn
++import androidx.media3.cast.DefaultMediaItemConverter
++import androidx.media3.cast.MediaItemConverter
++import androidx.media3.common.C
++import androidx.media3.common.MediaItem
++import androidx.media3.common.MimeTypes
++import androidx.media3.common.util.UnstableApi
++import com.google.android.gms.cast.MediaInfo
++import com.google.android.gms.cast.MediaQueueItem
++import com.google.android.gms.cast.MediaTrack
++
++/** 载入与切换字幕共用同一套编号。 */
++internal fun castSubtitleTrackId(index: Int): Long = index + 1L
++
++/** DefaultMediaItemConverter 会丢弃 subtitleConfigurations，这里补成 Cast 文本轨，并激活标为默认的那一条。 */
++@OptIn(UnstableApi::class)
++internal class SubtitleMediaItemConverter(
++    private val delegate: MediaItemConverter = DefaultMediaItemConverter(),
++) : MediaItemConverter {
++
++    override fun toMediaItem(mediaQueueItem: MediaQueueItem): MediaItem = delegate.toMediaItem(mediaQueueItem)
++
++    override fun toMediaQueueItem(mediaItem: MediaItem): MediaQueueItem {
++        val base = delegate.toMediaQueueItem(mediaItem)
++        val subtitles = mediaItem.localConfiguration?.subtitleConfigurations.orEmpty()
++        val media = base.media
++        if (subtitles.isEmpty() || media == null) return base
++
++        val tracks = subtitles.mapIndexed { index, subtitle ->
++            MediaTrack.Builder(castSubtitleTrackId(index), MediaTrack.TYPE_TEXT)
++                .setSubtype(MediaTrack.SUBTYPE_SUBTITLES)
++                .setContentId(subtitle.uri.toString())
++                .setContentType(subtitle.mimeType ?: MimeTypes.TEXT_VTT)
++                .apply {
++                    subtitle.language?.let { setLanguage(it) }
++                    subtitle.label?.let { setName(it) }
++                }
++                .build()
++        }
++        val info = MediaInfo.Builder(media.contentId)
++            .setMediaTracks(tracks)
++            .apply {
++                media.contentType?.let { setContentType(it) }
++                media.contentUrl?.let { setContentUrl(it) }
++                media.metadata?.let { setMetadata(it) }
++                media.customData?.let { setCustomData(it) }
++                if (media.streamType != MediaInfo.STREAM_TYPE_INVALID) setStreamType(media.streamType)
++                if (media.streamDuration > 0L) setStreamDuration(media.streamDuration)
++            }
++            .build()
++        val activeIds = tracks.filterIndexed { index, _ ->
++            subtitles[index].selectionFlags and C.SELECTION_FLAG_DEFAULT != 0
++        }.map { it.id }
++        return MediaQueueItem.Builder(info)
++            .setActiveTrackIds(activeIds.toLongArray())
++            .build()
++    }
++}
+diff --git a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/CastSubtitlePolicy.kt b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/CastSubtitlePolicy.kt
+new file mode 100644
+index 00000000..62541d7d
+--- /dev/null
++++ b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/CastSubtitlePolicy.kt
+@@ -0,0 +1,102 @@
++package com.android.purebilibili.feature.video.ui.overlay
++
++import android.content.Context
++import com.android.purebilibili.core.subtitle.SubtitleCue
++import com.android.purebilibili.core.subtitle.SubtitleDisplayMode
++import com.android.purebilibili.core.subtitle.SubtitleTrackMeta
++import com.android.purebilibili.core.util.Logger
++import com.android.purebilibili.feature.cast.LocalProxyServer
++import com.android.purebilibili.feature.video.subtitle.ImportedSubtitleTrack
++import com.android.purebilibili.plugin.sdk.CastSubtitleTrack
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.Dispatchers
++import kotlinx.coroutines.async
++import kotlinx.coroutines.awaitAll
++import kotlinx.coroutines.coroutineScope
++import kotlinx.coroutines.withContext
++
++/** 投屏可选的一条字幕：B 站字幕带 [track]，用户导入的字幕直接带 [cues]。 */
++internal data class CastSubtitleSource(
++    val id: String,
++    val language: String,
++    val label: String,
++    val track: SubtitleTrackMeta? = null,
++    val cues: List<SubtitleCue>? = null,
++)
++
++/** 投屏可用的全部字幕，以及手机 CC 当前显示的那一条；CC 关闭时 [selectedId] 为 null。 */
++internal data class CastSubtitleChoice(
++    val sources: List<CastSubtitleSource> = emptyList(),
++    val selectedId: String? = null,
++)
++
++internal fun resolveCastSubtitleChoice(
++    controls: SubtitleControlUiState,
++    nativeTracks: List<SubtitleTrackMeta>,
++    importedTracks: List<ImportedSubtitleTrack> = emptyList(),
++): CastSubtitleChoice {
++    val native = nativeTracks
++        .filter { track -> listOf("//", "http://", "https://").any { track.subtitleUrl.trim().startsWith(it) } }
++        .distinctBy { it.trackKey }
++        .map { track ->
++            CastSubtitleSource(
++                id = track.trackKey,
++                language = track.lan.removePrefix("ai-"),
++                label = track.lanDoc.ifBlank { track.lan },
++                track = track,
++            )
++        }
++    val sources = native + importedTracks.map { CastSubtitleSource(it.key, "", it.name, cues = it.cues) }
++    if (!controls.enabled || controls.displayMode == SubtitleDisplayMode.OFF) return CastSubtitleChoice(sources)
++    val selected = controls.trackOptions.firstOrNull { it.selected }
++    // 电视一次只显示一条文本轨：双语时送主字幕，只看副字幕时送副字幕。
++    val shown = if (controls.displayMode == SubtitleDisplayMode.SECONDARY_ONLY) {
++        controls.trackOptions.firstOrNull { !it.selected && it.label == controls.secondaryLabel } ?: selected
++    } else {
++        selected
++    }
++    return CastSubtitleChoice(sources, sources.firstOrNull { it.id == shown?.trackKey }?.id)
++}
++
++/** [requestedId] 是手机 CC 要求的字幕；它下载失败时 [activeId] 为 null。 */
++internal data class CastSubtitlePlan(
++    val tracks: List<CastSubtitleTrack>,
++    val requestedId: String?,
++    val activeId: String?,
++) {
++    val downloadFailed: Boolean get() = requestedId != activeId
++
++    companion object {
++        val NONE = CastSubtitlePlan(emptyList(), null, null)
++    }
++}
++
++/** 下载全部字幕并交给本地服务器，接收端载入后可直接切换；下载失败的那条不送。 */
++internal suspend fun prepareCastSubtitlePlan(
++    context: Context,
++    choice: CastSubtitleChoice,
++    loadCues: suspend (SubtitleTrackMeta) -> List<SubtitleCue>,
++): CastSubtitlePlan = withContext(Dispatchers.IO) {
++    val tracks = coroutineScope {
++        choice.sources.map { source ->
++            async {
++                val cues = try {
++                    source.cues ?: loadCues(checkNotNull(source.track))
++                } catch (cancelled: CancellationException) {
++                    throw cancelled
++                } catch (error: Exception) {
++                    Logger.w("CastSubtitle", "Load ${source.id} failed: ${error.message}")
++                    null
++                }
++                cues?.takeIf { it.isNotEmpty() }?.let {
++                    CastSubtitleTrack(source.id, LocalProxyServer.registerSubtitle(context, it), source.language, source.label)
++                }
++            }
++        }.awaitAll().filterNotNull()
++    }
++    CastSubtitlePlan(
++        tracks = tracks,
++        requestedId = choice.selectedId,
++        activeId = choice.selectedId?.takeIf { id -> tracks.any { it.id == id } },
++    )
++}
+diff --git a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
+index d4f82ce3..9d0d410d 100644
+--- a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
++++ b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
+@@ -115,6 +115,9 @@ import com.android.purebilibili.feature.video.ui.components.LandscapeSidePanelEd
+ import com.android.purebilibili.data.model.response.SponsorProgressMarker
+ import com.android.purebilibili.data.model.response.ViewPoint
+ import com.android.purebilibili.data.repository.VideoRepository
++import com.android.purebilibili.data.repository.SubtitleContentRepository
++import com.android.purebilibili.core.subtitle.SubtitleCue
++import com.android.purebilibili.core.subtitle.SubtitleTrackMeta
+ import com.android.purebilibili.data.repository.canFallbackCastToDirectVideoUrl
+ import com.android.purebilibili.data.repository.isCastDashManifestAvailable
+ import com.android.purebilibili.data.repository.selectCastDashAudio
+@@ -141,6 +144,8 @@ import kotlinx.coroutines.delay
+ import kotlinx.coroutines.isActive
+ import kotlinx.coroutines.launch
+ import kotlinx.coroutines.withContext
++import kotlinx.coroutines.withTimeoutOrNull
++import kotlinx.coroutines.flow.first
+ import kotlinx.coroutines.Dispatchers
+ 
+ import androidx.compose.ui.platform.LocalContext
+@@ -658,6 +663,15 @@ private fun VideoPlayerOverlayContent(
+     )
+     val subtitleControlState = subtitleTools.controls
+     val subtitleControlCallbacks = subtitleTools.callbacks
++    val acquiredSubtitleTracks = subtitleTools.session.acquiredTracks
++    val importedSubtitleTracks = subtitleTools.session.importedTracks
++    val castSubtitleChoice = remember(subtitleControlState, state.subtitleTracks, acquiredSubtitleTracks, importedSubtitleTracks) {
++        resolveCastSubtitleChoice(subtitleControlState, state.subtitleTracks + acquiredSubtitleTracks, importedSubtitleTracks)
++    }
++    val loadCastSubtitleCues: suspend (SubtitleTrackMeta) -> List<SubtitleCue> = { track ->
++        subtitleTools.session.acquiredCues[track.trackKey]
++            ?: SubtitleContentRepository.cues(track.subtitleUrl, bvid, cid, track.id, track.idStr, track.lan).getOrThrow()
++    }
+     val doubleTapLikeEnabled = state.doubleTapLikeEnabled
+     val onDoubleTapLike = actions.onDoubleTapLike
+     val currentAspectRatio = state.currentAspectRatio
+@@ -2230,6 +2244,10 @@ private fun VideoPlayerOverlayContent(
+             activeCastRouteState = activeCastRouteState,
+             lastCastMediaSignatureState = lastCastMediaSignatureState,
+             lastCastMediaUrlState = lastCastMediaUrlState,
++            subtitleControls = subtitleControlState,
++            subtitleTracksKnown = state.nativeSubtitleTracksKnown,
++            subtitleChoice = castSubtitleChoice,
++            loadSubtitleCues = loadCastSubtitleCues,
+         )
+ 
+ 
+@@ -4602,6 +4620,9 @@ internal fun PlaybackCdnDiagnosticsSheet(
+     }
+ }
+ 
++private const val CAST_SUBTITLE_WAIT_MS = 3_000L
++private const val CAST_SUBTITLE_SETTLE_MS = 400L
++
+ @Composable
+ internal fun PlayerCastPlaybackHost(
+     player: Player,
+@@ -4622,6 +4643,10 @@ internal fun PlayerCastPlaybackHost(
+     activeCastRouteState: MutableState<CastPluginRoute?>,
+     lastCastMediaSignatureState: MutableState<CastMediaSourceSignature?>,
+     lastCastMediaUrlState: MutableState<String?>,
++    subtitleControls: SubtitleControlUiState = SubtitleControlUiState(),
++    subtitleTracksKnown: Boolean = false,
++    subtitleChoice: CastSubtitleChoice = CastSubtitleChoice(),
++    loadSubtitleCues: suspend (SubtitleTrackMeta) -> List<SubtitleCue> = { emptyList() },
+ ) {
+     val context = LocalContext.current
+     var showCastDialog by showCastDialogState
+@@ -4635,6 +4660,46 @@ internal fun PlayerCastPlaybackHost(
+     }
+     val latestSignature by rememberUpdatedState(currentCastSignature)
+     val latestPlayer by rememberUpdatedState(player)
++    val latestSubtitleControls = rememberUpdatedState(subtitleControls)
++    val latestSubtitleTracksKnown = rememberUpdatedState(subtitleTracksKnown)
++    val latestSubtitleChoice = rememberUpdatedState(subtitleChoice)
++    val latestLoadSubtitleCues = rememberUpdatedState(loadSubtitleCues)
++    var lastCastSubtitleId by remember { mutableStateOf<String?>(null) }
++
++    // 字幕列表可能晚于播放地址到达，稍等片刻；没有字幕的视频超时后照常投屏。
++    suspend fun awaitCastSubtitlePlan(plugin: CastPluginApi): CastSubtitlePlan {
++        if (!plugin.supportsSubtitles) return CastSubtitlePlan.NONE
++        withTimeoutOrNull(CAST_SUBTITLE_WAIT_MS) {
++            snapshotFlow { latestSubtitleControls.value.trackAvailable || latestSubtitleTracksKnown.value }.first { it }
++        }
++        return prepareCastSubtitlePlan(context, latestSubtitleChoice.value, latestLoadSubtitleCues.value)
++    }
++
++    fun buildCastRequest(
++        resolution: CastMediaResolution,
++        plan: CastSubtitlePlan,
++        startPositionMs: Long,
++        autoplay: Boolean = true,
++    ) = CastPluginMediaRequest(
++        url = if (plan.tracks.isEmpty()) resolution.url else LocalProxyServer.ensureProxied(context, resolution.url),
++        title = videoTitle,
++        creator = videoOwnerName,
++        contentType = resolution.contentType,
++        startPositionMs = startPositionMs.coerceAtLeast(0L),
++        autoplay = autoplay,
++        subtitles = plan.tracks,
++        activeSubtitleId = plan.activeId,
++    )
++
++    fun castSentMessage(plan: CastSubtitlePlan): String = when {
++        plan.activeId != null -> context.getString(
++            R.string.vp_ov_cast_sent_with_subtitle,
++            plan.tracks.first { it.id == plan.activeId }.label,
++        )
++        plan.downloadFailed -> context.getString(R.string.vp_ov_cast_sent_subtitle_failed)
++        else -> context.getString(R.string.vp_ov_cast_sent)
++    }
++
+     if (showCastDialog) {
+         CastDevicePicker(nativePickerTheme) {
+             DeviceListDialog(
+@@ -4665,14 +4730,9 @@ internal fun PlayerCastPlaybackHost(
+                                 )
+                                 return@preparingCast
+                             }
+-                            val pluginCastUrl = resolution.url
+-                            val mediaRequest = CastPluginMediaRequest(
+-                                url = pluginCastUrl,
+-                                title = videoTitle,
+-                                creator = videoOwnerName,
+-                                contentType = resolution.contentType,
+-                                startPositionMs = player.currentPosition.coerceAtLeast(0L),
+-                            )
++                            val subtitlePlan = awaitCastSubtitlePlan(plugin)
++                            val mediaRequest = buildCastRequest(resolution, subtitlePlan, player.currentPosition)
++                            val pluginCastUrl = mediaRequest.url
+                             val result = plugin.cast(context, route, mediaRequest)
+                             if (result.isSuccess) {
+                                 val state = plugin.playbackState.value
+@@ -4680,6 +4740,7 @@ internal fun PlayerCastPlaybackHost(
+                                     if (currentCastSignature == latestSignature && player === latestPlayer) player.pause()
+                                     activeCastPlugin = plugin
+                                     activeCastRoute = route
++                                    lastCastSubtitleId = subtitlePlan.requestedId
+                                     lastCastMediaSignature = currentCastSignature
+                                     lastCastMediaUrl = pluginCastUrl
+                                 } else {
+@@ -4690,7 +4751,7 @@ internal fun PlayerCastPlaybackHost(
+                                 }
+                             }
+                             val message = if (result.isSuccess) {
+-                                context.getString(R.string.vp_ov_cast_sent)
++                                castSentMessage(subtitlePlan)
+                             } else {
+                                 context.getString(R.string.vp_ov_cast_failed, result.exceptionOrNull()?.toUserFriendlyMessage() ?: context.getString(R.string.plug_unknown_error))
+                             }
+@@ -4735,24 +4796,23 @@ internal fun PlayerCastPlaybackHost(
+                 return@preparingCast
+             }
+ 
+-            if (resolution.url == lastCastMediaUrl) {
++            val subtitlePlan = awaitCastSubtitlePlan(plugin)
++            val request = buildCastRequest(
++                resolution = resolution,
++                plan = subtitlePlan,
++                startPositionMs = pluginPlaybackState.value.currentPositionMs,
++                autoplay = pluginPlaybackState.value.isPlaying,
++            )
++            if (request.url == lastCastMediaUrl) {
+                 lastCastMediaSignature = currentCastSignature
+                 return@preparingCast
+             }
+ 
+-            val request = CastPluginMediaRequest(
+-                url = resolution.url,
+-                title = videoTitle,
+-                creator = videoOwnerName,
+-                contentType = resolution.contentType,
+-                startPositionMs = pluginPlaybackState.value.currentPositionMs.coerceAtLeast(0L),
+-                autoplay = pluginPlaybackState.value.isPlaying
+-            )
+-
+             val result = plugin.cast(context, route, request)
+             if (result.isSuccess) {
++                lastCastSubtitleId = subtitlePlan.requestedId
+                 lastCastMediaSignature = currentCastSignature
+-                lastCastMediaUrl = resolution.url
++                lastCastMediaUrl = request.url
+             } else {
+                 AppStatusPillBus.showOrToast(
+                     context,
+@@ -4760,6 +4820,60 @@ internal fun PlayerCastPlaybackHost(
+             }
+         }
+     }
++
++    // 电视字幕跟随手机 CC；换源期间交给上面的重新投送处理。
++    LaunchedEffect(
++        subtitleChoice.selectedId, currentCastSignature, lastCastMediaSignature,
++        activeCastPlugin, activeCastRoute, isRemotePlaybackActive,
++    ) {
++        val plugin = activeCastPlugin ?: return@LaunchedEffect
++        val route = activeCastRoute ?: return@LaunchedEffect
++        if (!plugin.supportsSubtitles || !isRemotePlaybackActive) return@LaunchedEffect
++        if (lastCastMediaSignature != currentCastSignature || subtitleChoice.selectedId == lastCastSubtitleId) {
++            return@LaunchedEffect
++        }
++        // 切换语言时选中项会短暂变化，等它稳定。
++        delay(CAST_SUBTITLE_SETTLE_MS)
++        LocalProxyServer.preparingCast {
++            val plan = prepareCastSubtitlePlan(context, latestSubtitleChoice.value, latestLoadSubtitleCues.value)
++            // 先记录再下命令：重新投送会改变播放状态并重启本效果。
++            lastCastSubtitleId = plan.requestedId
++            if (plan.downloadFailed) {
++                AppStatusPillBus.showOrToast(context, context.getString(R.string.vp_ov_cast_subtitle_failed))
++                return@preparingCast
++            }
++            var result = plugin.selectSubtitle(plan.activeId)
++            if (result.isFailure) {
++                // 这条字幕没有随媒体载入（例如投屏时字幕列表还没到）：从目前进度重新投送。
++                val resolution = resolveCastPlayUrl(
++                    context = context,
++                    currentAid = currentAid,
++                    cid = cid,
++                    currentQuality = currentQuality,
++                    currentVideoUrl = currentVideoUrl,
++                    currentEpId = currentEpId,
++                    currentAudioUrl = currentAudioUrl,
++                )
++                if (resolution != null) {
++                    val latest = pluginPlaybackState.value
++                    val request = buildCastRequest(resolution, plan, latest.currentPositionMs, latest.isPlaying)
++                    result = plugin.cast(context, route, request)
++                    if (result.isSuccess) lastCastMediaUrl = request.url
++                }
++            }
++            AppStatusPillBus.showOrToast(
++                context,
++                when {
++                    result.isFailure -> context.getString(R.string.vp_ov_cast_subtitle_switch_failed)
++                    plan.activeId == null -> context.getString(R.string.vp_ov_cast_subtitle_off)
++                    else -> context.getString(
++                        R.string.vp_ov_cast_subtitle_shown,
++                        plan.tracks.first { it.id == plan.activeId }.label,
++                    )
++                },
++            )
++        }
++    }
+ }
+ 
+ @Composable
+diff --git a/app/src/main/res/values-en/strings_video_player.xml b/app/src/main/res/values-en/strings_video_player.xml
+index 737dbb1e..2fd1fc42 100644
+--- a/app/src/main/res/values-en/strings_video_player.xml
++++ b/app/src/main/res/values-en/strings_video_player.xml
+@@ -178,6 +178,12 @@
+     <string name="vp_ov_cast_sent">Cast command sent</string>
+     <string name="vp_ov_cast_failed">Cast failed: %1$s</string>
+     <string name="vp_ov_cast_quality_failed">Cast quality switch failed: %1$s</string>
++    <string name="vp_ov_cast_sent_with_subtitle">Cast command sent (subtitles: %1$s)</string>
++    <string name="vp_ov_cast_sent_subtitle_failed">Cast command sent, but subtitles failed to download</string>
++    <string name="vp_ov_cast_subtitle_shown">TV subtitles: %1$s</string>
++    <string name="vp_ov_cast_subtitle_off">TV subtitles off</string>
++    <string name="vp_ov_cast_subtitle_failed">TV subtitles failed to download</string>
++    <string name="vp_ov_cast_subtitle_switch_failed">Could not switch TV subtitles</string>
+     <string name="vp_ov_listen_video">Audio Mode</string>
+     <string name="vp_ov_cast">Cast</string>
+     <string name="vp_ov_sleep_timer">Sleep Timer</string>
+diff --git a/app/src/main/res/values-zh-rTW/strings_video_player.xml b/app/src/main/res/values-zh-rTW/strings_video_player.xml
+index 23899995..a2e8e1a4 100644
+--- a/app/src/main/res/values-zh-rTW/strings_video_player.xml
++++ b/app/src/main/res/values-zh-rTW/strings_video_player.xml
+@@ -178,6 +178,12 @@
+     <string name="vp_ov_cast_sent">已發送投屏指令</string>
+     <string name="vp_ov_cast_failed">投屏失敗：%1$s</string>
+     <string name="vp_ov_cast_quality_failed">投屏畫質切換失敗：%1$s</string>
++    <string name="vp_ov_cast_sent_with_subtitle">已發送投屏指令（字幕：%1$s）</string>
++    <string name="vp_ov_cast_sent_subtitle_failed">已發送投屏指令，字幕下載失敗</string>
++    <string name="vp_ov_cast_subtitle_shown">電視字幕：%1$s</string>
++    <string name="vp_ov_cast_subtitle_off">電視字幕已關閉</string>
++    <string name="vp_ov_cast_subtitle_failed">電視字幕下載失敗</string>
++    <string name="vp_ov_cast_subtitle_switch_failed">電視字幕切換失敗</string>
+     <string name="vp_ov_listen_video">聽影片</string>
+     <string name="vp_ov_cast">投屏</string>
+     <string name="vp_ov_sleep_timer">定時關閉</string>
+diff --git a/app/src/main/res/values/strings_video_player.xml b/app/src/main/res/values/strings_video_player.xml
+index b60c94a4..8f823e81 100644
+--- a/app/src/main/res/values/strings_video_player.xml
++++ b/app/src/main/res/values/strings_video_player.xml
+@@ -178,6 +178,12 @@
+     <string name="vp_ov_cast_sent">已发送投屏指令</string>
+     <string name="vp_ov_cast_failed">投屏失败：%1$s</string>
+     <string name="vp_ov_cast_quality_failed">投屏画质切换失败：%1$s</string>
++    <string name="vp_ov_cast_sent_with_subtitle">已发送投屏指令（字幕：%1$s）</string>
++    <string name="vp_ov_cast_sent_subtitle_failed">已发送投屏指令，字幕下载失败</string>
++    <string name="vp_ov_cast_subtitle_shown">电视字幕：%1$s</string>
++    <string name="vp_ov_cast_subtitle_off">电视字幕已关闭</string>
++    <string name="vp_ov_cast_subtitle_failed">电视字幕下载失败</string>
++    <string name="vp_ov_cast_subtitle_switch_failed">电视字幕切换失败</string>
+     <string name="vp_ov_listen_video">听视频</string>
+     <string name="vp_ov_cast">投屏</string>
+     <string name="vp_ov_sleep_timer">定时关闭</string>
+diff --git a/app/src/test/java/com/android/purebilibili/feature/plugin/googlecast/CastSubtitleTest.kt b/app/src/test/java/com/android/purebilibili/feature/plugin/googlecast/CastSubtitleTest.kt
+new file mode 100644
+index 00000000..bc2adccd
+--- /dev/null
++++ b/app/src/test/java/com/android/purebilibili/feature/plugin/googlecast/CastSubtitleTest.kt
+@@ -0,0 +1,151 @@
++package com.android.purebilibili.feature.plugin.googlecast
++
++import com.android.purebilibili.core.subtitle.SubtitleCue
++import com.android.purebilibili.core.subtitle.SubtitleDisplayMode
++import com.android.purebilibili.core.subtitle.SubtitleTrackMeta
++import com.android.purebilibili.core.subtitle.SubtitleTrackOption
++import com.android.purebilibili.feature.cast.LocalProxyServer
++import com.android.purebilibili.feature.video.subtitle.ImportedSubtitleTrack
++import com.android.purebilibili.feature.video.ui.overlay.CastSubtitleChoice
++import com.android.purebilibili.feature.video.ui.overlay.SubtitleControlUiState
++import com.android.purebilibili.feature.video.ui.overlay.prepareCastSubtitlePlan
++import com.android.purebilibili.feature.video.ui.overlay.resolveCastSubtitleChoice
++import com.android.purebilibili.plugin.sdk.CastPluginMediaRequest
++import com.android.purebilibili.plugin.sdk.CastSubtitleTrack
++import java.net.HttpURLConnection
++import java.net.URL
++import kotlinx.coroutines.runBlocking
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++import org.junit.runner.RunWith
++import org.robolectric.RobolectricTestRunner
++import org.robolectric.RuntimeEnvironment
++
++@RunWith(RobolectricTestRunner::class)
++class CastSubtitleTest {
++
++    private val subtitles = listOf(
++        CastSubtitleTrack("zh", "http://192.168.1.2:8901/subtitle/a.vtt", "zh", "中文（自动生成）"),
++        CastSubtitleTrack("en", "http://192.168.1.2:8901/subtitle/b.vtt", "en", "English"),
++    )
++
++    private fun queueItem(tracks: List<CastSubtitleTrack>, activeId: String?) =
++        SubtitleMediaItemConverter().toMediaQueueItem(
++            buildMedia3CastMediaItem(
++                CastPluginMediaRequest(
++                    url = "http://192.168.1.2:8901/dash/a.mpd",
++                    title = "t",
++                    contentType = "application/dash+xml",
++                    subtitles = tracks,
++                    activeSubtitleId = activeId,
++                )
++            )
++        )
++
++    @After
++    fun tearDown() = LocalProxyServer.stopAndClear()
++
++    @Test
++    fun receiverGetsEverySubtitleAsVttTextTrackAndOnlyTheSelectedOneIsActive() {
++        val item = queueItem(subtitles, "en")
++        val tracks = item.media!!.mediaTracks!!
++        assertEquals(subtitles.map { it.url }, tracks.map { it.contentId })
++        assertTrue(tracks.all { it.type == com.google.android.gms.cast.MediaTrack.TYPE_TEXT && it.contentType == "text/vtt" })
++        assertEquals(listOf("zh", "en"), tracks.map { it.language })
++        assertEquals(listOf(tracks[1].id), item.activeTrackIds!!.toList())
++        assertEquals("http://192.168.1.2:8901/dash/a.mpd", item.media!!.contentUrl)
++        assertTrue(queueItem(subtitles, null).activeTrackIds.let { it == null || it.isEmpty() })
++        assertTrue(queueItem(emptyList(), null).media!!.mediaTracks.isNullOrEmpty())
++    }
++
++    @Test
++    fun subtitleSwitchUsesTheSameIdsAsTheLoadedTracks() {
++        val loadedIds = queueItem(subtitles, null).media!!.mediaTracks!!.map { it.id }
++        assertEquals(listOf(loadedIds[1]), resolveCastSubtitleTrackIds(subtitles, "en")!!.toList())
++        assertEquals(emptyList<Long>(), resolveCastSubtitleTrackIds(subtitles, null)!!.toList())
++        assertNull(resolveCastSubtitleTrackIds(subtitles, "ja"))
++    }
++
++    private val zh = SubtitleTrackMeta(lan = "ai-zh", lanDoc = "中文（自动生成）", subtitleUrl = "//aisubtitle.hdslb.com/bfs/ai_subtitle/prod/a")
++    private val en = SubtitleTrackMeta(lan = "ai-en", lanDoc = "English", subtitleUrl = "//aisubtitle.hdslb.com/bfs/ai_subtitle/prod/b")
++    private val bpx = SubtitleTrackMeta(lan = "ja", lanDoc = "ja", subtitleUrl = "bpx://external-subtitle")
++    private val cues = listOf(SubtitleCue(1_500, 3_661_250, "a<b & c"))
++    private val imported = ImportedSubtitleTrack("local:1", "my.srt", cues)
++
++    private fun controls(selected: String?, mode: SubtitleDisplayMode) = SubtitleControlUiState(
++        trackAvailable = true,
++        enabled = mode != SubtitleDisplayMode.OFF,
++        displayMode = mode,
++        secondaryLabel = "English",
++        trackOptions = listOf(zh, en, bpx).map { SubtitleTrackOption(it.trackKey, it.lan, it.lanDoc, it.trackKey == selected, true) } +
++            SubtitleTrackOption("local:1", "local", "my.srt", selected == "local:1", false),
++    )
++
++    private fun shown(selected: String?, mode: SubtitleDisplayMode) =
++        resolveCastSubtitleChoice(controls(selected, mode), listOf(zh, en, bpx), listOf(imported)).selectedId
++
++    @Test
++    fun tvShowsWhatThePhoneCcShows() {
++        assertEquals(zh.trackKey, shown(zh.trackKey, SubtitleDisplayMode.PRIMARY_ONLY))
++        assertEquals(en.trackKey, shown(en.trackKey, SubtitleDisplayMode.PRIMARY_ONLY))
++        assertEquals(zh.trackKey, shown(zh.trackKey, SubtitleDisplayMode.BILINGUAL))
++        assertEquals(en.trackKey, shown(zh.trackKey, SubtitleDisplayMode.SECONDARY_ONLY))
++        assertEquals("local:1", shown("local:1", SubtitleDisplayMode.PRIMARY_ONLY))
++        assertNull(shown(zh.trackKey, SubtitleDisplayMode.OFF))
++        assertNull(shown(bpx.trackKey, SubtitleDisplayMode.PRIMARY_ONLY))
++        val sources = resolveCastSubtitleChoice(controls(null, SubtitleDisplayMode.OFF), listOf(zh, en, bpx, zh), listOf(imported)).sources
++        assertEquals(listOf(zh.trackKey, en.trackKey, "local:1"), sources.map { it.id })
++        assertEquals(listOf("zh", "en", ""), sources.map { it.language })
++    }
++
++    @Test
++    fun webVttEscapesTextAndSkipsEmptyCues() {
++        val vtt = LocalProxyServer.buildWebVtt(cues + SubtitleCue(5_000, 6_000, "  ") + SubtitleCue(7_000, 7_000, "x"))
++        assertEquals("WEBVTT\n\n00:00:01.500 --> 01:01:01.250\na&lt;b &amp; c\n\n", vtt)
++    }
++
++    private fun get(url: String) = URL(url).openConnection() as HttpURLConnection
++
++    /** 接收端拿到的是手机局域网地址，测试里换成本机回环地址去下载。 */
++    private fun loopback(url: String): String = URL(url).let { "http://127.0.0.1:${it.port}${it.file}" }
++
++    @Test
++    fun receiverDownloadsRegisteredSubtitleWithCors() {
++        val context = RuntimeEnvironment.getApplication()
++        val url = LocalProxyServer.registerSubtitle(context, cues)
++        assertEquals(url, LocalProxyServer.registerSubtitle(context, cues))
++        val vtt = get(loopback(url))
++        assertEquals(200, vtt.responseCode)
++        assertEquals("*", vtt.getHeaderField("Access-Control-Allow-Origin"))
++        assertTrue(vtt.contentType.startsWith("text/vtt"))
++        assertEquals(LocalProxyServer.buildWebVtt(cues), vtt.inputStream.bufferedReader().readText())
++        assertEquals(404, get(loopback(url).replace(Regex("/subtitle/[0-9a-f]+"), "/subtitle/0000")).responseCode)
++    }
++
++    @Test
++    fun planKeepsTracksThatDownloadedAndReportsWhenTheSelectedOneFailed() = runBlocking {
++        val context = RuntimeEnvironment.getApplication()
++        val sources = resolveCastSubtitleChoice(controls(null, SubtitleDisplayMode.OFF), listOf(zh, en), listOf(imported)).sources
++        val loader: suspend (SubtitleTrackMeta) -> List<SubtitleCue> = { track ->
++            if (track == en) error("HTTP 403") else cues
++        }
++
++        val ok = prepareCastSubtitlePlan(context, CastSubtitleChoice(sources, zh.trackKey), loader)
++        assertEquals(listOf(zh.trackKey, "local:1"), ok.tracks.map { it.id })
++        assertEquals(zh.trackKey, ok.activeId)
++        assertFalse(ok.downloadFailed)
++        assertTrue(ok.tracks.all { it.url.contains("/subtitle/") && it.url.endsWith(".vtt") })
++
++        val failed = prepareCastSubtitlePlan(context, CastSubtitleChoice(sources, en.trackKey), loader)
++        assertNull(failed.activeId)
++        assertTrue(failed.downloadFailed)
++
++        val off = prepareCastSubtitlePlan(context, CastSubtitleChoice(sources, null), loader)
++        assertNull(off.activeId)
++        assertFalse(off.downloadFailed)
++    }
++}
+diff --git a/plugin-sdk/src/main/java/com/android/purebilibili/plugin/sdk/CastPluginApi.kt b/plugin-sdk/src/main/java/com/android/purebilibili/plugin/sdk/CastPluginApi.kt
+index 544dded6..90eab064 100644
+--- a/plugin-sdk/src/main/java/com/android/purebilibili/plugin/sdk/CastPluginApi.kt
++++ b/plugin-sdk/src/main/java/com/android/purebilibili/plugin/sdk/CastPluginApi.kt
+@@ -17,7 +17,19 @@ data class CastPluginMediaRequest(
+     val creator: String = "",
+     val contentType: String = "video/mp4",
+     val startPositionMs: Long = 0L,
+-    val autoplay: Boolean = true
++    val autoplay: Boolean = true,
++    /** 随媒体一起载入的外挂字幕，接收端可随时切换。 */
++    val subtitles: List<CastSubtitleTrack> = emptyList(),
++    /** 载入后显示的字幕；null 表示不显示。 */
++    val activeSubtitleId: String? = null,
++)
++
++/** [url] 是接收端能直接下载的 WebVTT 地址。 */
++data class CastSubtitleTrack(
++    val id: String,
++    val url: String,
++    val language: String,
++    val label: String,
+ )
+ 
+ data class CastPluginPlaybackState(
+@@ -53,6 +65,9 @@ interface CastPluginApi : Plugin {
+         get() = defaultPlaybackState
+     val isDiscovering: StateFlow<Boolean>
+         get() = defaultIsDiscovering
++    /** 为 true 时宿主才会在投屏请求里带上 [CastPluginMediaRequest.subtitles]。 */
++    val supportsSubtitles: Boolean
++        get() = false
+ 
+     fun startRouteDiscovery(context: Context)
+     fun stopRouteDiscovery()
+@@ -74,6 +89,9 @@ interface CastPluginApi : Plugin {
+         Result.failure(UnsupportedOperationException("暂停控制不支持"))
+     suspend fun seek(positionMs: Long): Result<Unit> =
+         Result.failure(UnsupportedOperationException("进度控制不支持"))
++    /** 切换已载入媒体的字幕，null 表示关闭。 */
++    suspend fun selectSubtitle(subtitleId: String?): Result<Unit> =
++        Result.failure(UnsupportedOperationException("不支持切换字幕"))
+     suspend fun controlSession(sessionId: String, action: CastSessionAction): Result<Unit> =
+         Result.failure(UnsupportedOperationException("不支持会话控制"))
+ }

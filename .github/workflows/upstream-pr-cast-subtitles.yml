@@ -1,0 +1,116 @@
+name: Upstream PR - Cast subtitles
+
+# 驗證準備送給 jay3-yy/BiliPai 的 PR：套在官方 main 的指定版本上，跑測試並產出可安裝的 APK。
+on:
+  push:
+    paths:
+      - 'upstream-pr/**'
+      - '.github/workflows/upstream-pr-cast-subtitles.yml'
+  workflow_dispatch:
+    inputs:
+      base_ref:
+        description: '官方 BiliPai 的分支、標籤或 commit'
+        required: true
+        default: '81e7764559f81e22c4dcdf8d7380c0d554cd33cd'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  BASE_REF: ${{ inputs.base_ref || '81e7764559f81e22c4dcdf8d7380c0d554cd33cd' }}
+  PATCH: upstream-pr/cast-subtitles.patch
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [tests, apk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout this repository
+        uses: actions/checkout@v4
+
+      - name: Checkout BiliPai source
+        uses: actions/checkout@v4
+        with:
+          repository: jay3-yy/BiliPai
+          ref: ${{ env.BASE_REF }}
+          path: bilipai-src
+
+      - name: Apply patch
+        working-directory: bilipai-src
+        run: git apply --index "../$PATCH"
+
+      # 多執行緒產生字節碼時偶爾會當掉（ArrayIndexOutOfBoundsException），只在這裡的建置改成單執行緒，不屬於 PR。
+      - name: Use single-threaded Kotlin backend
+        working-directory: bilipai-src
+        run: |
+          sed -i 's/-Xbackend-threads=4/-Xbackend-threads=1/' app/build.gradle.kts
+          grep -q 'Xbackend-threads=1' app/build.gradle.kts
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android SDK packages
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager --licenses || true
+          $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager \
+            "platform-tools" \
+            "platforms;android-37.2" \
+            "platforms;android-37.0" \
+            "build-tools;37.0.0"
+
+      - name: Run cast tests
+        if: matrix.task == 'tests'
+        working-directory: bilipai-src
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          for i in 1 2 3; do
+            ./gradlew :app:testDebugUnitTest --no-daemon --no-build-cache \
+              --tests 'com.android.purebilibili.feature.plugin.googlecast.*' \
+              --tests 'com.android.purebilibili.feature.cast.*' \
+              --tests 'com.android.purebilibili.feature.video.subtitle.*' \
+              --tests '*VideoPlayerOverlay*' 2>&1 | tee build.log && exit 0
+            grep -qE "Could not (resolve|find|GET|HEAD|download)" build.log || exit 1
+            sleep 30
+          done
+          exit 1
+
+      - name: Upload test report
+        if: always() && matrix.task == 'tests'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cast-subtitles-test-report
+          path: bilipai-src/app/build/test-results/testDebugUnitTest/*.xml
+          if-no-files-found: ignore
+
+      - name: Build smooth APK
+        if: matrix.task == 'apk'
+        working-directory: bilipai-src
+        run: |
+          set -o pipefail
+          chmod +x gradlew
+          for i in 1 2 3; do
+            ./gradlew :app:assembleSmooth -x :app:lintVitalSmooth --no-daemon 2>&1 | tee build.log && exit 0
+            grep -qE "Could not (resolve|find|GET|HEAD|download)" build.log || exit 1
+            sleep 30
+          done
+          exit 1
+
+      - name: Upload APK
+        if: matrix.task == 'apk'
+        uses: actions/upload-artifact@v4
+        with:
+          name: BiliPai-main-cast-subtitles-smooth-apk
+          path: bilipai-src/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
