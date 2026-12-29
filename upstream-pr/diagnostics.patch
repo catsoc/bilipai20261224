@@ -50,7 +50,7 @@ index 61e49a18..871af39a 100644
          if (session.method == Method.OPTIONS) {
              val corsHeaders = corsHeaders()
 diff --git a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt
-index 82fcea7f..c79bdbc1 100644
+index 82fcea7f..2183d956 100644
 --- a/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt
 +++ b/app/src/main/java/com/android/purebilibili/feature/plugin/googlecast/Media3CastPlaybackController.kt
 @@ -320,8 +320,12 @@ internal object Media3CastPlaybackController {
@@ -76,7 +76,7 @@ index 82fcea7f..c79bdbc1 100644
 +        val status = client.mediaStatus ?: return "接收端还没回报状态"
 +        val info = client.mediaInfo
 +        val tracks = info?.mediaTracks.orEmpty().joinToString { track ->
-+            "#${track.id} type=${track.type} ${track.contentType} ${track.language} ${track.contentId.substringBefore('?').takeLast(40)}"
++            "#${track.id} type=${track.type} ${track.contentType} ${track.language} ${track.contentId?.substringBefore('?')?.takeLast(40)}"
 +        }
 +        return buildString {
 +            append("接收端状态 playerState=${status.playerState} idleReason=${status.idleReason}\n")
@@ -90,18 +90,10 @@ index 82fcea7f..c79bdbc1 100644
          remotePlayer?.let { return it }
          return RemoteCastPlayer.Builder(appContext)
 diff --git a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
-index 9d0d410d..79df2aac 100644
+index 9d0d410d..ada15187 100644
 --- a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
 +++ b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/VideoPlayerOverlay.kt
-@@ -136,6 +136,7 @@ import com.android.purebilibili.core.ui.components.AppSurface
- import com.android.purebilibili.core.ui.components.AppThemeAdaptiveTabRow
- import com.android.purebilibili.core.ui.components.AppTextButton
- import androidx.compose.foundation.rememberScrollState
-+import androidx.compose.foundation.verticalScroll
- import com.android.purebilibili.core.ui.components.appVerticalScroll as verticalScroll
- import com.android.purebilibili.core.ui.AppModalBottomSheet
- import com.android.purebilibili.core.ui.AppModalPresentation
-@@ -4665,6 +4666,39 @@ internal fun PlayerCastPlaybackHost(
+@@ -4665,6 +4665,39 @@ internal fun PlayerCastPlaybackHost(
      val latestSubtitleChoice = rememberUpdatedState(subtitleChoice)
      val latestLoadSubtitleCues = rememberUpdatedState(loadSubtitleCues)
      var lastCastSubtitleId by remember { mutableStateOf<String?>(null) }
@@ -141,7 +133,7 @@ index 9d0d410d..79df2aac 100644
  
      // 字幕列表可能晚于播放地址到达，稍等片刻；没有字幕的视频超时后照常投屏。
      suspend fun awaitCastSubtitlePlan(plugin: CastPluginApi): CastSubtitlePlan {
-@@ -4672,7 +4706,16 @@ internal fun PlayerCastPlaybackHost(
+@@ -4672,7 +4705,16 @@ internal fun PlayerCastPlaybackHost(
          withTimeoutOrNull(CAST_SUBTITLE_WAIT_MS) {
              snapshotFlow { latestSubtitleControls.value.trackAvailable || latestSubtitleTracksKnown.value }.first { it }
          }
@@ -159,7 +151,7 @@ index 9d0d410d..79df2aac 100644
      }
  
      fun buildCastRequest(
-@@ -4730,9 +4773,16 @@ internal fun PlayerCastPlaybackHost(
+@@ -4730,9 +4772,16 @@ internal fun PlayerCastPlaybackHost(
                                  )
                                  return@preparingCast
                              }
@@ -176,7 +168,7 @@ index 9d0d410d..79df2aac 100644
                              val result = plugin.cast(context, route, mediaRequest)
                              if (result.isSuccess) {
                                  val state = plugin.playbackState.value
-@@ -4750,6 +4800,10 @@ internal fun PlayerCastPlaybackHost(
+@@ -4750,6 +4799,10 @@ internal fun PlayerCastPlaybackHost(
                                      lastCastMediaUrl = null
                                  }
                              }
@@ -187,7 +179,7 @@ index 9d0d410d..79df2aac 100644
                              val message = if (result.isSuccess) {
                                  castSentMessage(subtitlePlan)
                              } else {
-@@ -4843,6 +4897,8 @@ internal fun PlayerCastPlaybackHost(
+@@ -4843,6 +4896,8 @@ internal fun PlayerCastPlaybackHost(
                  return@preparingCast
              }
              var result = plugin.selectSubtitle(plan.activeId)
