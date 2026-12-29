@@ -146,7 +146,7 @@ index 00000000..deb5eded
 +    }
 +}
 diff --git a/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt b/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
-index 055b9f43..61e49a18 100644
+index 055b9f43..7bf8531f 100644
 --- a/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
 +++ b/app/src/main/java/com/android/purebilibili/feature/cast/LocalProxyServer.kt
 @@ -1,6 +1,7 @@
@@ -211,7 +211,19 @@ index 055b9f43..61e49a18 100644
                  authorizedTargets.clear()
              }
          }
-@@ -269,6 +295,44 @@ class LocalProxyServer(port: Int = 8901) : NanoHTTPD(port) {
+@@ -244,7 +270,10 @@ class LocalProxyServer(port: Int = 8901) : NanoHTTPD(port) {
+         fun stopIfIdle(): Unit = synchronized(bootstrapLock) {
+             if (sharedServer == null || preparations.get() != 0) return@synchronized
+             val anyCastActive = SsdpCastClient.playbackState.value.isActive ||
+-                com.android.purebilibili.feature.plugin.googlecast.Media3CastPlaybackController.playbackState.value.isActive ||
++                com.android.purebilibili.feature.plugin.googlecast.Media3CastPlaybackController.playbackState.value.let {
++                    // 刚播完时下一P马上要接着投，别把服务器停掉。
++                    it.isActive || it.isEnded
++                } ||
+                 com.android.purebilibili.feature.plugin.googlecast.GoogleCastPlaybackController.playbackState.value.isActive
+             if (!anyCastActive) {
+                 stopAndClear()
+@@ -269,6 +298,44 @@ class LocalProxyServer(port: Int = 8901) : NanoHTTPD(port) {
              return "http://$ipAddress:$activePort${dashManifestPath(key)}"
          }
  
@@ -740,7 +752,7 @@ index 00000000..46aace65
 +}
 diff --git a/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/CastPartAutoNext.kt b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/CastPartAutoNext.kt
 new file mode 100644
-index 00000000..0c30d7fb
+index 00000000..b912e2c8
 --- /dev/null
 +++ b/app/src/main/java/com/android/purebilibili/feature/video/ui/overlay/CastPartAutoNext.kt
 @@ -0,0 +1,133 @@
@@ -816,7 +828,7 @@ index 00000000..0c30d7fb
 +    }
 +
 +    fun updateSubtitleLanguage(cid: Long, language: String?) {
-+        _session.update { if (it?.cid == cid) it.copy(subtitleLanguage = language) else it }
++        _session.update { session -> session?.takeIf { it.cid == cid }?.copy(subtitleLanguage = language) ?: session }
 +    }
 +
 +    private suspend fun advance(context: Context) {
@@ -847,7 +859,7 @@ index 00000000..0c30d7fb
 +        result
 +            .onSuccess { plan ->
 +                _session.update { session ->
-+                    if (session?.cid != current.cid || session.plugin !== current.plugin) return@update session
++                    if (session == null || session.cid != current.cid || session.plugin !== current.plugin) return@update session
 +                    session.copy(
 +                        cid = next,
 +                        subtitleLanguage = plan.tracks.firstOrNull { it.id == plan.activeId }?.language
